@@ -1,0 +1,6 @@
+{
+  "name": "Kemaskini Hakmilik KPPU",
+  "description": "Aplikasi pengekstrakan data dokumen PDF daripada folder Google Drive untuk mengemas kini Google Sheets secara tersusun.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
