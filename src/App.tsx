@@ -17,6 +17,7 @@ import {
   Trash2,
   AlertCircle,
   SlidersHorizontal,
+  ArrowRight,
 } from 'lucide-react';
 import {
   clearAccessToken,
@@ -27,15 +28,20 @@ import {
 } from './lib/auth';
 import {
   appendSheetRows,
+  batchUpdateSheetCells,
+  columnLetterToIndex,
+  extractCrossCheckViaServer,
   extractDriveIdFromInput,
   extractPdfViaServer,
   getDriveFolderMetadata,
   getSpreadsheetMetadata,
   GoogleAuthExpiredError,
+  indexToColumnLetter,
   listFolderPdfs,
   readSheetValues,
   writeSheetHeaders,
 } from './lib/googleApi';
+import { findBestSheetRowMatch } from './lib/matching';
 import {
   COLUMN_PRESETS,
   createColumnsFromHeaders,
@@ -43,24 +49,34 @@ import {
 } from './data/presets';
 import type {
   ColumnDefinition,
+  CrossCheckRow,
   DriveFolder,
   DrivePdfFile,
   ExtractedRow,
   ExtractionStatus,
   SpreadsheetMetadata,
+  SyncMode,
 } from './types';
 import { GoogleSignInButton } from './components/GoogleSignInButton';
 import { DriveFolderPickerModal } from './components/DriveFolderPickerModal';
 import { SheetPickerModal } from './components/SheetPickerModal';
-import { ConfirmSheetWriteModal } from './components/ConfirmSheetWriteModal';
+import {
+  ConfirmSheetWriteModal,
+  type CellUpdatePreviewItem,
+} from './components/ConfirmSheetWriteModal';
 import { ColumnConfigPanel } from './components/ColumnConfigPanel';
 
 type WorkspaceSection = 'setup' | 'pdfs' | 'preview' | 'columns';
 type PdfFilter = 'all' | 'pending' | 'extracted' | 'in_sheet';
+type CrossCheckFilter = 'all' | 'ready' | 'unmatched' | 'filled';
 
-const PREFS_STORAGE_KEY = 'kppu_pdf_sheets_prefs_v1';
+const PREFS_STORAGE_KEY = 'kppu_pdf_sheets_prefs_v2';
 
 interface SavedPrefs {
+  syncMode?: SyncMode;
+  matchColumnLetter?: string;
+  targetColumnLetter?: string;
+  skipExistingTarget?: boolean;
   folder?: DriveFolder | null;
   spreadsheetId?: string | null;
   sheetTab?: string | null;
@@ -97,6 +113,11 @@ function formatDateShort(iso?: string): string {
   });
 }
 
+function sanitizeColumnLetter(val: string, fallback: string): string {
+  const clean = val.trim().toUpperCase().replace(/[^A-Z]/g, '').slice(0, 3);
+  return clean || fallback;
+}
+
 export default function App() {
   const initialPrefs = useMemo(() => loadSavedPrefs(), []);
 
@@ -108,6 +129,18 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [activeSection, setActiveSection] = useState<WorkspaceSection>('setup');
+
+  // Sync Mode & Cross-Check Column Mapping (Default: D -> U)
+  const [syncMode, setSyncMode] = useState<SyncMode>(initialPrefs.syncMode ?? 'crosscheck');
+  const [matchColumnLetter, setMatchColumnLetter] = useState<string>(
+    initialPrefs.matchColumnLetter ?? 'D'
+  );
+  const [targetColumnLetter, setTargetColumnLetter] = useState<string>(
+    initialPrefs.targetColumnLetter ?? 'U'
+  );
+  const [skipExistingTarget, setSkipExistingTarget] = useState<boolean>(
+    initialPrefs.skipExistingTarget ?? true
+  );
 
   // Drive source state
   const [selectedFolder, setSelectedFolder] = useState<DriveFolder | null>(
@@ -127,8 +160,9 @@ export default function App() {
   const [sheetHeaders, setSheetHeaders] = useState<string[]>([]);
   const [sheetRows, setSheetRows] = useState<string[][]>([]);
   const [loadingSheet, setLoadingSheet] = useState(false);
+  const [sheetEmptyTargetOnly, setSheetEmptyTargetOnly] = useState(false);
 
-  // Column schema & instructions
+  // Column schema & instructions (for append mode + extra AI instructions)
   const [columns, setColumns] = useState<ColumnDefinition[]>(() =>
     initialPrefs.columns && initialPrefs.columns.length > 0
       ? initialPrefs.columns
@@ -142,6 +176,8 @@ export default function App() {
   const [extractionStatusMap, setExtractionStatusMap] = useState<
     Record<string, ExtractionStatus>
   >({});
+  const [crossCheckRows, setCrossCheckRows] = useState<CrossCheckRow[]>([]);
+  const [crossCheckFilter, setCrossCheckFilter] = useState<CrossCheckFilter>('all');
   const [extractedRows, setExtractedRows] = useState<ExtractedRow[]>([]);
   const [batchProgress, setBatchProgress] = useState<{
     current: number;
@@ -160,10 +196,33 @@ export default function App() {
     text: string;
   } | null>(null);
 
+  const matchColIndex = useMemo(
+    () => columnLetterToIndex(matchColumnLetter),
+    [matchColumnLetter]
+  );
+  const targetColIndex = useMemo(
+    () => columnLetterToIndex(targetColumnLetter),
+    [targetColumnLetter]
+  );
+
+  const matchColumnHeaderName = useMemo(
+    () => sheetHeaders[matchColIndex] || `Lajur ${matchColumnLetter}`,
+    [sheetHeaders, matchColIndex, matchColumnLetter]
+  );
+
+  const targetColumnHeaderName = useMemo(
+    () => sheetHeaders[targetColIndex] || 'ID Hakmilik Baru',
+    [sheetHeaders, targetColIndex]
+  );
+
   // Persist non-sensitive workspace preferences
   useEffect(() => {
     try {
       const prefs: SavedPrefs = {
+        syncMode,
+        matchColumnLetter,
+        targetColumnLetter,
+        skipExistingTarget,
         folder: selectedFolder,
         spreadsheetId: spreadsheet?.spreadsheetId ?? initialPrefs.spreadsheetId ?? null,
         sheetTab: selectedTab || null,
@@ -174,7 +233,18 @@ export default function App() {
     } catch {
       // Ignore storage quota errors
     }
-  }, [selectedFolder, spreadsheet, selectedTab, columns, customInstructions, initialPrefs.spreadsheetId]);
+  }, [
+    syncMode,
+    matchColumnLetter,
+    targetColumnLetter,
+    skipExistingTarget,
+    selectedFolder,
+    spreadsheet,
+    selectedTab,
+    columns,
+    customInstructions,
+    initialPrefs.spreadsheetId,
+  ]);
 
   const handleAuthExpired = useCallback(() => {
     clearAccessToken();
@@ -183,7 +253,6 @@ export default function App() {
     setAuthError('Sesi Google telah tamat tempoh. Sila log masuk semula untuk meneruskan.');
   }, []);
 
-  // Auth listener
   useEffect(() => {
     const unsubscribe = initAuth(
       (authedUser, accessToken) => {
@@ -226,7 +295,12 @@ export default function App() {
   );
 
   const refreshSheetTabData = useCallback(
-    async (spreadsheetId: string, tabName: string, activeToken: string, syncHeadersIfPresent = false) => {
+    async (
+      spreadsheetId: string,
+      tabName: string,
+      activeToken: string,
+      syncHeadersIfPresent = false
+    ) => {
       if (!spreadsheetId || !tabName) return;
       setLoadingSheet(true);
       try {
@@ -273,11 +347,35 @@ export default function App() {
             await refreshSheetTabData(meta.spreadsheetId, tab, token, false);
           }
         } catch {
-          // Saved spreadsheet might no longer be accessible; ignore quietly
+          // Saved spreadsheet might no longer be accessible
         }
       })();
     }
   }, [token]);
+
+  // Re-run matching automatically if sheetRows or matchColIndex updates on unsynced cross-check rows
+  useEffect(() => {
+    if (sheetRows.length === 0) return;
+    setCrossCheckRows((prev) =>
+      prev.map((item) => {
+        if (item.synced || item.matchedSheetRowNumber !== null) return item;
+        const match = findBestSheetRowMatch(
+          item.extractedMatchValue,
+          item.alternativeIdentifiers,
+          item.fileName,
+          sheetRows,
+          matchColIndex,
+          matchColumnLetter
+        );
+        if (match.rowNumber === null) return item;
+        return {
+          ...item,
+          matchedSheetRowNumber: match.rowNumber,
+          matchedReason: match.reason,
+        };
+      })
+    );
+  }, [sheetRows, matchColIndex, matchColumnLetter]);
 
   const handleLogin = async () => {
     setIsLoggingIn(true);
@@ -383,7 +481,24 @@ export default function App() {
     }
   };
 
-  // Duplicate detection against existing Google Sheet rows
+  // Options for manual Sheet row dropdown in Cross-Check mode
+  const sheetRowOptions = useMemo(() => {
+    return sheetRows.map((row, idx) => ({
+      rowNumber: idx + 2,
+      matchVal: String(row[matchColIndex] ?? '').trim(),
+      targetVal: String(row[targetColIndex] ?? '').trim(),
+    }));
+  }, [sheetRows, matchColIndex, targetColIndex]);
+
+  const emptyTargetRowCount = useMemo(
+    () =>
+      sheetRows.filter(
+        (r) => String(r[matchColIndex] ?? '').trim().length > 0 && !String(r[targetColIndex] ?? '').trim()
+      ).length,
+    [sheetRows, matchColIndex, targetColIndex]
+  );
+
+  // Duplicate detection for append mode
   const { existingFileIds, existingFileNames } = useMemo(() => {
     const idSet = new Set<string>();
     const nameSet = new Set<string>();
@@ -421,10 +536,15 @@ export default function App() {
     return { existingFileIds: idSet, existingFileNames: nameSet };
   }, [sheetHeaders, sheetRows]);
 
-  const isPdfInSheet = useCallback(
-    (pdf: DrivePdfFile) =>
-      existingFileIds.has(pdf.id) || existingFileNames.has(pdf.name.trim().toLowerCase()),
-    [existingFileIds, existingFileNames]
+  const isPdfAlreadyCompleted = useCallback(
+    (pdf: DrivePdfFile) => {
+      if (syncMode === 'append') {
+        return existingFileIds.has(pdf.id) || existingFileNames.has(pdf.name.trim().toLowerCase());
+      }
+      // In crosscheck mode, check if this PDF has synced rows
+      return crossCheckRows.some((r) => r.fileId === pdf.id && r.synced);
+    },
+    [syncMode, existingFileIds, existingFileNames, crossCheckRows]
   );
 
   const filteredPdfs = useMemo(() => {
@@ -433,24 +553,88 @@ export default function App() {
         const q = pdfSearch.trim().toLowerCase();
         if (!pdf.name.toLowerCase().includes(q)) return false;
       }
-      const inSheet = isPdfInSheet(pdf);
+      const inSheet = isPdfAlreadyCompleted(pdf);
       const status = extractionStatusMap[pdf.id]?.state ?? 'idle';
       if (pdfFilter === 'in_sheet') return inSheet;
       if (pdfFilter === 'extracted') return status === 'done';
       if (pdfFilter === 'pending') return !inSheet && status !== 'done';
       return true;
     });
-  }, [pdfs, pdfSearch, pdfFilter, isPdfInSheet, extractionStatusMap]);
+  }, [pdfs, pdfSearch, pdfFilter, isPdfAlreadyCompleted, extractionStatusMap]);
 
   const selectedPdfList = useMemo(
     () => pdfs.filter((p) => selectedPdfIds[p.id]),
     [pdfs, selectedPdfIds]
   );
 
-  const unsyncedRows = useMemo(
+  const unsyncedAppendRows = useMemo(
     () => extractedRows.filter((r) => !r.synced),
     [extractedRows]
   );
+
+  const unsyncedCrossCheckRows = useMemo(
+    () => crossCheckRows.filter((r) => !r.synced),
+    [crossCheckRows]
+  );
+
+  const readyCrossCheckUpdates: CellUpdatePreviewItem[] = useMemo(() => {
+    const items: CellUpdatePreviewItem[] = [];
+    const seenCells = new Set<string>();
+
+    for (const row of unsyncedCrossCheckRows) {
+      if (row.matchedSheetRowNumber === null) continue;
+      const newVal = row.newHakmilikId.trim();
+      if (!newVal) continue;
+
+      const sheetArrIdx = row.matchedSheetRowNumber - 2;
+      const sheetRow = sheetRows[sheetArrIdx] ?? [];
+      const currentTargetVal = String(sheetRow[targetColIndex] ?? '').trim();
+      const matchVal = String(sheetRow[matchColIndex] ?? '').trim();
+
+      if (skipExistingTarget && currentTargetVal.length > 0) continue;
+
+      const cellA1 = `${targetColumnLetter}${row.matchedSheetRowNumber}`;
+      if (seenCells.has(cellA1)) continue;
+      seenCells.add(cellA1);
+
+      items.push({
+        rowNumber: row.matchedSheetRowNumber,
+        cellA1,
+        matchColumnValue: matchVal,
+        currentTargetValue: currentTargetVal,
+        newTargetValue: newVal,
+        fileName: row.fileName,
+      });
+    }
+    return items;
+  }, [
+    unsyncedCrossCheckRows,
+    sheetRows,
+    targetColIndex,
+    matchColIndex,
+    skipExistingTarget,
+    targetColumnLetter,
+  ]);
+
+  const filteredCrossCheckRows = useMemo(() => {
+    return unsyncedCrossCheckRows.filter((row) => {
+      if (crossCheckFilter === 'all') return true;
+      const isMatched = row.matchedSheetRowNumber !== null;
+      const currentTargetVal = isMatched
+        ? String(sheetRows[row.matchedSheetRowNumber! - 2]?.[targetColIndex] ?? '').trim()
+        : '';
+      if (crossCheckFilter === 'unmatched') return !isMatched;
+      if (crossCheckFilter === 'filled') return isMatched && currentTargetVal.length > 0;
+      if (crossCheckFilter === 'ready') {
+        return (
+          isMatched &&
+          row.newHakmilikId.trim().length > 0 &&
+          (!skipExistingTarget || currentTargetVal.length === 0)
+        );
+      }
+      return true;
+    });
+  }, [unsyncedCrossCheckRows, crossCheckFilter, sheetRows, targetColIndex, skipExistingTarget]);
 
   const extractFiles = async (targetFiles: DrivePdfFile[]) => {
     const activeToken = getAccessToken() || token;
@@ -463,6 +647,23 @@ export default function App() {
     setBanner(null);
     let successCount = 0;
     let errorCount = 0;
+
+    // Sample reference values from Column D (prioritizing rows where Column U is empty)
+    const prioritizedSampleValues =
+      syncMode === 'crosscheck'
+        ? [
+            ...sheetRows
+              .filter(
+                (r) =>
+                  String(r[matchColIndex] ?? '').trim().length > 0 &&
+                  !String(r[targetColIndex] ?? '').trim()
+              )
+              .map((r) => String(r[matchColIndex] ?? '').trim()),
+            ...sheetRows
+              .filter((r) => String(r[matchColIndex] ?? '').trim().length > 0)
+              .map((r) => String(r[matchColIndex] ?? '').trim()),
+          ].slice(0, 100)
+        : [];
 
     for (let i = 0; i < targetFiles.length; i++) {
       const file = targetFiles[i];
@@ -477,57 +678,108 @@ export default function App() {
       }));
 
       try {
-        const result = await extractPdfViaServer(activeToken, {
-          fileId: file.id,
-          fileName: file.name,
-          columns,
-          customInstructions,
-        });
-
-        const nowLabel = new Date().toLocaleString('ms-MY', {
-          day: '2-digit',
-          month: '2-digit',
-          year: 'numeric',
-          hour: '2-digit',
-          minute: '2-digit',
-        });
-
-        const newRows: ExtractedRow[] = result.rows.map((rawValues, rIdx) => {
-          const filledValues: Record<string, string> = {};
-          for (const col of columns) {
-            if (col.systemKey === 'fileName') {
-              filledValues[col.name] = file.name;
-            } else if (col.systemKey === 'fileId') {
-              filledValues[col.name] = file.id;
-            } else if (col.systemKey === 'updatedAt') {
-              filledValues[col.name] = nowLabel;
-            } else {
-              filledValues[col.name] = rawValues[col.name] ?? '';
-            }
-          }
-          return {
-            rowKey: `${file.id}_${rIdx}_${Date.now()}`,
+        if (syncMode === 'crosscheck') {
+          const result = await extractCrossCheckViaServer(activeToken, {
             fileId: file.id,
             fileName: file.name,
-            documentSummary: result.documentSummary,
-            values: filledValues,
-            synced: false,
-          };
-        });
+            matchColumnLetter,
+            matchColumnHeader: matchColumnHeaderName,
+            targetColumnLetter,
+            targetColumnHeader: targetColumnHeaderName,
+            sampleMatchValues: Array.from(new Set(prioritizedSampleValues)),
+            customInstructions,
+          });
 
-        setExtractedRows((prev) => [
-          ...prev.filter((r) => r.fileId !== file.id || r.synced),
-          ...newRows,
-        ]);
-        setExtractionStatusMap((prev) => ({
-          ...prev,
-          [file.id]: {
-            state: 'done',
-            summary: result.documentSummary,
-            rowCount: newRows.length,
-          },
-        }));
-        successCount++;
+          const newMatches: CrossCheckRow[] = result.matches.map((m, idx) => {
+            const matched = findBestSheetRowMatch(
+              m.matchValue,
+              m.alternativeIdentifiers,
+              file.name,
+              sheetRows,
+              matchColIndex,
+              matchColumnLetter
+            );
+            return {
+              rowKey: `cc_${file.id}_${idx}_${Date.now()}`,
+              fileId: file.id,
+              fileName: file.name,
+              documentSummary: result.documentSummary,
+              extractedMatchValue: m.matchValue,
+              alternativeIdentifiers: m.alternativeIdentifiers,
+              newHakmilikId: m.newHakmilikId,
+              evidence: m.evidence,
+              matchedSheetRowNumber: matched.rowNumber,
+              matchedReason: matched.reason,
+              synced: false,
+            };
+          });
+
+          setCrossCheckRows((prev) => [
+            ...prev.filter((r) => r.fileId !== file.id || r.synced),
+            ...newMatches,
+          ]);
+          setExtractionStatusMap((prev) => ({
+            ...prev,
+            [file.id]: {
+              state: 'done',
+              summary: result.documentSummary,
+              rowCount: newMatches.length,
+            },
+          }));
+          successCount++;
+        } else {
+          const result = await extractPdfViaServer(activeToken, {
+            fileId: file.id,
+            fileName: file.name,
+            columns,
+            customInstructions,
+          });
+
+          const nowLabel = new Date().toLocaleString('ms-MY', {
+            day: '2-digit',
+            month: '2-digit',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+          });
+
+          const newRows: ExtractedRow[] = result.rows.map((rawValues, rIdx) => {
+            const filledValues: Record<string, string> = {};
+            for (const col of columns) {
+              if (col.systemKey === 'fileName') {
+                filledValues[col.name] = file.name;
+              } else if (col.systemKey === 'fileId') {
+                filledValues[col.name] = file.id;
+              } else if (col.systemKey === 'updatedAt') {
+                filledValues[col.name] = nowLabel;
+              } else {
+                filledValues[col.name] = rawValues[col.name] ?? '';
+              }
+            }
+            return {
+              rowKey: `${file.id}_${rIdx}_${Date.now()}`,
+              fileId: file.id,
+              fileName: file.name,
+              documentSummary: result.documentSummary,
+              values: filledValues,
+              synced: false,
+            };
+          });
+
+          setExtractedRows((prev) => [
+            ...prev.filter((r) => r.fileId !== file.id || r.synced),
+            ...newRows,
+          ]);
+          setExtractionStatusMap((prev) => ({
+            ...prev,
+            [file.id]: {
+              state: 'done',
+              summary: result.documentSummary,
+              rowCount: newRows.length,
+            },
+          }));
+          successCount++;
+        }
       } catch (err: unknown) {
         if (err instanceof GoogleAuthExpiredError) {
           setBatchProgress(null);
@@ -551,7 +803,10 @@ export default function App() {
     if (successCount > 0 && errorCount === 0) {
       setBanner({
         type: 'success',
-        text: `${successCount} dokumen PDF berjaya diekstrak. Semak data di jadual pratonton sebelum mengemas kini Google Sheet.`,
+        text:
+          syncMode === 'crosscheck'
+            ? `${successCount} dokumen PDF selesai disemak silang dengan Lajur ${matchColumnLetter}. Semak padanan dan ID Hakmilik Baru sebelum melengkapkan Lajur ${targetColumnLetter}.`
+            : `${successCount} dokumen PDF berjaya diekstrak. Semak data di jadual pratonton sebelum mengemas kini Google Sheet.`,
       });
       setActiveSection('preview');
       setPreviewMode('new');
@@ -571,13 +826,40 @@ export default function App() {
   const handleSelectAllPending = () => {
     const next: Record<string, boolean> = {};
     for (const pdf of filteredPdfs) {
-      if (!isPdfInSheet(pdf)) {
+      if (!isPdfAlreadyCompleted(pdf)) {
         next[pdf.id] = true;
       }
     }
     setSelectedPdfIds(next);
   };
 
+  // Cross-Check table handlers
+  const handleUpdateCrossCheckRow = (rowKey: string, patch: Partial<CrossCheckRow>) => {
+    setCrossCheckRows((prev) =>
+      prev.map((row) => (row.rowKey === rowKey ? { ...row, ...patch } : row))
+    );
+  };
+
+  const handleRematchRow = (row: CrossCheckRow) => {
+    const matched = findBestSheetRowMatch(
+      row.extractedMatchValue,
+      row.alternativeIdentifiers,
+      row.fileName,
+      sheetRows,
+      matchColIndex,
+      matchColumnLetter
+    );
+    handleUpdateCrossCheckRow(row.rowKey, {
+      matchedSheetRowNumber: matched.rowNumber,
+      matchedReason: matched.reason,
+    });
+  };
+
+  const handleDeleteCrossCheckRow = (rowKey: string) => {
+    setCrossCheckRows((prev) => prev.filter((r) => r.rowKey !== rowKey));
+  };
+
+  // Append table handlers
   const handleCellChange = (rowKey: string, columnName: string, nextValue: string) => {
     setExtractedRows((prev) =>
       prev.map((row) =>
@@ -615,47 +897,77 @@ export default function App() {
 
   const handleConfirmWriteToSheet = async () => {
     const activeToken = getAccessToken() || token;
-    if (!activeToken || !spreadsheet || !selectedTab || unsyncedRows.length === 0) return;
+    if (!activeToken || !spreadsheet || !selectedTab) return;
 
     setIsWritingSheet(true);
     try {
-      // Determine exact target column order:
-      // If Sheet already has headers, align strictly with Sheet headers; otherwise write columns as headers.
-      const targetHeaders =
-        sheetHeaders.length > 0 ? sheetHeaders : columns.map((c) => c.name);
+      if (syncMode === 'crosscheck') {
+        if (readyCrossCheckUpdates.length === 0) return;
 
-      if (sheetHeaders.length === 0) {
-        await writeSheetHeaders(
+        const { totalUpdatedCells } = await batchUpdateSheetCells(
           activeToken,
           spreadsheet.spreadsheetId,
           selectedTab,
-          targetHeaders
+          readyCrossCheckUpdates.map((u) => ({
+            cellA1: u.cellA1,
+            value: u.newTargetValue,
+          }))
         );
+
+        const updatedRowNums = new Set(readyCrossCheckUpdates.map((u) => u.rowNumber));
+        setCrossCheckRows((prev) =>
+          prev.map((r) =>
+            r.matchedSheetRowNumber !== null && updatedRowNums.has(r.matchedSheetRowNumber)
+              ? { ...r, synced: true }
+              : r
+          )
+        );
+
+        setIsConfirmWriteOpen(false);
+        await refreshSheetTabData(spreadsheet.spreadsheetId, selectedTab, activeToken, false);
+        setPreviewMode('existing');
+        setBanner({
+          type: 'success',
+          text: `Berjaya melengkapkan ${totalUpdatedCells} sel di Lajur ${targetColumnLetter} dalam "${spreadsheet.title}" (tab: ${selectedTab}).`,
+        });
+      } else {
+        if (unsyncedAppendRows.length === 0) return;
+        const targetHeaders =
+          sheetHeaders.length > 0 ? sheetHeaders : columns.map((c) => c.name);
+
+        if (sheetHeaders.length === 0) {
+          await writeSheetHeaders(
+            activeToken,
+            spreadsheet.spreadsheetId,
+            selectedTab,
+            targetHeaders
+          );
+        }
+
+        const matrix = unsyncedAppendRows.map((row) =>
+          targetHeaders.map((header) => row.values[header] ?? '')
+        );
+
+        const { updatedRows } = await appendSheetRows(
+          activeToken,
+          spreadsheet.spreadsheetId,
+          selectedTab,
+          matrix
+        );
+
+        const syncedKeys = new Set(unsyncedAppendRows.map((r) => r.rowKey));
+        setExtractedRows((prev) =>
+          prev.map((r) => (syncedKeys.has(r.rowKey) ? { ...r, synced: true } : r))
+        );
+
+        setIsConfirmWriteOpen(false);
+        await refreshSheetTabData(spreadsheet.spreadsheetId, selectedTab, activeToken, false);
+        setPreviewMode('existing');
+        setBanner({
+          type: 'success',
+          text: `Berjaya menambah ${updatedRows} baris baharu ke dalam "${spreadsheet.title}" (tab: ${selectedTab}).`,
+        });
       }
-
-      const matrix = unsyncedRows.map((row) =>
-        targetHeaders.map((header) => row.values[header] ?? '')
-      );
-
-      const { updatedRows } = await appendSheetRows(
-        activeToken,
-        spreadsheet.spreadsheetId,
-        selectedTab,
-        matrix
-      );
-
-      const syncedKeys = new Set(unsyncedRows.map((r) => r.rowKey));
-      setExtractedRows((prev) =>
-        prev.map((r) => (syncedKeys.has(r.rowKey) ? { ...r, synced: true } : r))
-      );
-
-      setIsConfirmWriteOpen(false);
-      await refreshSheetTabData(spreadsheet.spreadsheetId, selectedTab, activeToken, false);
-      setPreviewMode('existing');
-      setBanner({
-        type: 'success',
-        text: `Berjaya menambah ${updatedRows} baris baharu ke dalam "${spreadsheet.title}" (tab: ${selectedTab}).`,
-      });
     } catch (err: unknown) {
       if (err instanceof GoogleAuthExpiredError) {
         setIsConfirmWriteOpen(false);
@@ -664,7 +976,7 @@ export default function App() {
       }
       setBanner({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Gagal mengemas kini Google Sheet.',
+        text: err instanceof Error ? err.message : 'Gagal mengemaskini Google Sheet.',
       });
       setIsConfirmWriteOpen(false);
     } finally {
@@ -673,8 +985,6 @@ export default function App() {
   };
 
   const handleExportCsv = () => {
-    if (unsyncedRows.length === 0) return;
-    const headers = columns.map((c) => c.name);
     const escapeCsv = (val: string) => {
       const s = String(val ?? '');
       if (s.includes('"') || s.includes(',') || s.includes('\n')) {
@@ -682,9 +992,55 @@ export default function App() {
       }
       return s;
     };
+
+    if (syncMode === 'crosscheck') {
+      if (unsyncedCrossCheckRows.length === 0) return;
+      const headers = [
+        'Fail PDF',
+        `Nilai Padanan PDF (Lajur ${matchColumnLetter})`,
+        'Baris Google Sheet',
+        `Nilai Lajur ${matchColumnLetter} di Sheet`,
+        `Nilai Semasa Lajur ${targetColumnLetter}`,
+        `ID Hakmilik Baru (Lajur ${targetColumnLetter})`,
+        'Bukti / Petikan PDF',
+      ];
+      const csvLines = [
+        headers.map(escapeCsv).join(','),
+        ...unsyncedCrossCheckRows.map((r) => {
+          const sRow =
+            r.matchedSheetRowNumber !== null
+              ? sheetRows[r.matchedSheetRowNumber - 2] ?? []
+              : [];
+          return [
+            r.fileName,
+            r.extractedMatchValue,
+            r.matchedSheetRowNumber ? String(r.matchedSheetRowNumber) : '',
+            String(sRow[matchColIndex] ?? ''),
+            String(sRow[targetColIndex] ?? ''),
+            r.newHakmilikId,
+            r.evidence,
+          ]
+            .map(escapeCsv)
+            .join(',');
+        }),
+      ];
+      const blob = new Blob([csvLines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `padanan_lajur_${matchColumnLetter}_ke_${targetColumnLetter}_${new Date().toISOString().slice(0, 10)}.csv`;
+      link.click();
+      URL.revokeObjectURL(url);
+      return;
+    }
+
+    if (unsyncedAppendRows.length === 0) return;
+    const headers = columns.map((c) => c.name);
     const csvLines = [
       headers.map(escapeCsv).join(','),
-      ...unsyncedRows.map((row) => headers.map((h) => escapeCsv(row.values[h] ?? '')).join(',')),
+      ...unsyncedAppendRows.map((row) =>
+        headers.map((h) => escapeCsv(row.values[h] ?? '')).join(',')
+      ),
     ];
     const blob = new Blob([csvLines.join('\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -696,6 +1052,20 @@ export default function App() {
   };
 
   const displayHeaders = sheetHeaders.length > 0 ? sheetHeaders : columns.map((c) => c.name);
+  const previewCount =
+    syncMode === 'crosscheck' ? unsyncedCrossCheckRows.length : unsyncedAppendRows.length;
+
+  const displayedSheetRows = useMemo(() => {
+    return sheetRows
+      .map((row, idx) => ({ row, rowNumber: idx + 2 }))
+      .filter((item) => {
+        if (!sheetEmptyTargetOnly) return true;
+        return (
+          String(item.row[matchColIndex] ?? '').trim().length > 0 &&
+          !String(item.row[targetColIndex] ?? '').trim()
+        );
+      });
+  }, [sheetRows, sheetEmptyTargetOnly, matchColIndex, targetColIndex]);
 
   return (
     <div id="top" className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
@@ -746,7 +1116,7 @@ export default function App() {
                     : 'hover:text-slate-900'
                 }`}
               >
-                Pratonton Data
+                Padanan & Sheet
               </button>
               <button
                 type="button"
@@ -795,15 +1165,15 @@ export default function App() {
         <main className="mx-auto flex w-full max-w-4xl flex-1 flex-col justify-center px-4 py-12 sm:px-6">
           <div className="rounded-2xl border border-slate-200 bg-white p-8 sm:p-10">
             <p className="text-xs font-medium text-emerald-800">
-              Aliran Kerja Google Drive ke Google Sheets
+              Semakan Silang Lajur D ke Lajur U · Google Drive & Sheets
             </p>
             <h1 className="mt-2 max-w-2xl text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl [text-wrap:balance]">
-              Ekstrak maklumat dokumen PDF daripada Google Drive terus ke Google Sheets
+              Padankan dokumen PDF daripada Google Drive ke Lajur D dan lengkapkan ID Hakmilik Baru di Lajur U
             </h1>
             <p className="mt-3 max-w-2xl text-sm leading-relaxed text-slate-600">
-              Sambungkan akaun Google anda untuk memilih folder sumber PDF, membaca medan penting
-              secara berstruktur termasuk dokumen imbasan, menyemak jadual pratonton, dan
-              mengemas kini rekod baharu tanpa duplikasi.
+              Log masuk dengan akaun Google untuk membaca folder PDF anda, menyemak silang rekod
+              dengan Lajur D dalam Google Sheet, mengekstrak ID Hakmilik Baru, dan mengisi Lajur U
+              secara tepat setelah pengesahan.
             </p>
 
             {authError && (
@@ -830,23 +1200,26 @@ export default function App() {
                   01. Pilih Folder & Sheet
                 </div>
                 <p className="mt-1 text-xs leading-relaxed text-slate-600">
-                  Pilih folder PDF dalam Google Drive serta fail dan tab Google Sheet sasaran anda.
+                  Pilih folder PDF dalam Google Drive serta hamparan Google Sheet yang mempunyai
+                  data rujukan di Lajur D.
                 </p>
               </div>
               <div>
                 <div className="text-xs font-semibold text-slate-900">
-                  02. Ekstrak Medan PDF
+                  02. Semak Silang PDF & Lajur D
                 </div>
                 <p className="mt-1 text-xs leading-relaxed text-slate-600">
-                  Pilih dokumen yang belum direkodkan dan ekstrak medan mengikut lajur hamparan.
+                  Aplikasi membaca ID Hakmilik Baru daripada setiap PDF dan memadankannya dengan
+                  baris yang betul di Lajur D.
                 </p>
               </div>
               <div>
                 <div className="text-xs font-semibold text-slate-900">
-                  03. Semak & Kemas Kini
+                  03. Lengkapkan Lajur U
                 </div>
                 <p className="mt-1 text-xs leading-relaxed text-slate-600">
-                  Sunting sebarang nilai dalam jadual pratonton dan sahkan sebelum baris ditulis.
+                  Semak senarai sel sasaran (U2, U3, ...) dan sahkan kemas kini tanpa mengganggu
+                  lajur lain dalam Sheet.
                 </p>
               </div>
             </div>
@@ -881,18 +1254,26 @@ export default function App() {
               </div>
               <div className="mt-0.5 truncate text-xs text-slate-500 tabular-nums">
                 {spreadsheet && selectedTab
-                  ? `Tab: ${selectedTab} · ${sheetRows.length} baris`
-                  : 'Pilih atau cipta Sheet'}
+                  ? `Tab: ${selectedTab} · ${sheetRows.length} baris (${emptyTargetRowCount} Lajur ${targetColumnLetter} kosong)`
+                  : 'Pilih Google Sheet'}
               </div>
             </div>
 
             <div className="rounded-xl border border-slate-200 bg-white px-5 py-4">
-              <div className="text-xs text-slate-500">Pratonton Kemas Kini</div>
-              <div className="mt-1 font-mono text-sm font-semibold text-emerald-700 tabular-nums">
-                {unsyncedRows.length} baris baharu
+              <div className="text-xs text-slate-500">
+                {syncMode === 'crosscheck'
+                  ? `Padanan Lajur ${matchColumnLetter} → ${targetColumnLetter}`
+                  : 'Pratonton Baris Baharu'}
               </div>
-              <div className="mt-0.5 text-xs text-slate-500 tabular-nums">
-                {columns.length} lajur dikonfigurasi
+              <div className="mt-1 font-mono text-sm font-semibold text-emerald-700 tabular-nums">
+                {syncMode === 'crosscheck'
+                  ? `${readyCrossCheckUpdates.length} sel sedia diisi`
+                  : `${unsyncedAppendRows.length} baris baharu`}
+              </div>
+              <div className="mt-0.5 truncate text-xs text-slate-500">
+                {syncMode === 'crosscheck'
+                  ? `Sasaran: ${targetColumnHeaderName}`
+                  : `${columns.length} lajur dikonfigurasi`}
               </div>
             </div>
           </section>
@@ -932,7 +1313,7 @@ export default function App() {
               [
                 ['setup', '01. Sumber'],
                 ['pdfs', `02. PDF (${pdfs.length})`],
-                ['preview', `03. Pratonton (${unsyncedRows.length})`],
+                ['preview', `03. Padanan (${previewCount})`],
                 ['columns', '04. Lajur'],
               ] as const
             ).map(([key, label]) => (
@@ -997,11 +1378,9 @@ export default function App() {
                 >
                   <span className="inline-flex items-center gap-2.5">
                     <Table2 className="h-4 w-4 shrink-0" />
-                    <span>03. Pratonton & Sheet</span>
+                    <span>03. Padanan & Sheet</span>
                   </span>
-                  <span className="font-mono text-xs opacity-80 tabular-nums">
-                    {unsyncedRows.length}
-                  </span>
+                  <span className="font-mono text-xs opacity-80 tabular-nums">{previewCount}</span>
                 </button>
 
                 <button
@@ -1018,7 +1397,9 @@ export default function App() {
                     <span>04. Tetapan Lajur</span>
                   </span>
                   <span className="font-mono text-xs opacity-80 tabular-nums">
-                    {columns.length}
+                    {syncMode === 'crosscheck'
+                      ? `${matchColumnLetter}→${targetColumnLetter}`
+                      : columns.length}
                   </span>
                 </button>
               </div>
@@ -1040,6 +1421,119 @@ export default function App() {
               {/* SECTION 1: SETUP */}
               {activeSection === 'setup' && (
                 <div className="space-y-6">
+                  {/* Cross-Check Rule Card (D -> U) */}
+                  <div className="rounded-xl border border-slate-200 bg-white p-6">
+                    <div className="flex flex-col gap-4 border-b border-slate-100 pb-4 sm:flex-row sm:items-center sm:justify-between">
+                      <div>
+                        <h2 className="text-base font-semibold text-slate-900">
+                          Mod Kemas Kini Google Sheet
+                        </h2>
+                        <p className="mt-0.5 text-xs text-slate-500">
+                          Semak silang data daripada PDF dengan Lajur {matchColumnLetter} dan
+                          lengkapkan ID Hakmilik Baru di Lajur {targetColumnLetter}.
+                        </p>
+                      </div>
+
+                      <div className="inline-flex rounded-lg bg-slate-100 p-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setSyncMode('crosscheck')}
+                          className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                            syncMode === 'crosscheck'
+                              ? 'bg-white text-slate-900 shadow-sm'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          Padanan Lajur ({matchColumnLetter} → {targetColumnLetter})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSyncMode('append')}
+                          className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                            syncMode === 'append'
+                              ? 'bg-white text-slate-900 shadow-sm'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          Tambah Baris Baharu
+                        </button>
+                      </div>
+                    </div>
+
+                    {syncMode === 'crosscheck' ? (
+                      <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-3">
+                        <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
+                          <label className="block text-xs font-medium text-slate-600">
+                            Lajur Cross-Check dalam Sheet
+                          </label>
+                          <div className="mt-2 flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={matchColumnLetter}
+                              onChange={(e) =>
+                                setMatchColumnLetter(sanitizeColumnLetter(e.target.value, 'D'))
+                              }
+                              maxLength={3}
+                              className="h-9 w-16 rounded-md border border-slate-200 bg-white px-2 text-center font-mono text-sm font-semibold uppercase text-slate-900 focus:border-emerald-700 focus:outline-none"
+                            />
+                            <span className="truncate text-xs text-slate-700">
+                              {sheetHeaders[matchColIndex]
+                                ? `(${sheetHeaders[matchColIndex]})`
+                                : '(Rujukan dari PDF)'}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
+                          <label className="block text-xs font-medium text-slate-600">
+                            Lajur Sasaran Kemaskini (ID Hakmilik Baru)
+                          </label>
+                          <div className="mt-2 flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={targetColumnLetter}
+                              onChange={(e) =>
+                                setTargetColumnLetter(sanitizeColumnLetter(e.target.value, 'U'))
+                              }
+                              maxLength={3}
+                              className="h-9 w-16 rounded-md border border-slate-200 bg-white px-2 text-center font-mono text-sm font-semibold uppercase text-emerald-800 focus:border-emerald-700 focus:outline-none"
+                            />
+                            <span className="truncate text-xs text-slate-700">
+                              {sheetHeaders[targetColIndex]
+                                ? `(${sheetHeaders[targetColIndex]})`
+                                : '(ID Hakmilik Baru)'}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-col justify-center rounded-lg border border-slate-200 bg-slate-50 p-4">
+                          <label className="flex cursor-pointer items-start gap-2.5 text-xs text-slate-700">
+                            <input
+                              type="checkbox"
+                              checked={skipExistingTarget}
+                              onChange={(e) => setSkipExistingTarget(e.target.checked)}
+                              className="mt-0.5 h-4 w-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-700"
+                            />
+                            <span>
+                              <span className="font-medium text-slate-900">
+                                Lindungi sel sedia terisi
+                              </span>
+                              <span className="mt-0.5 block text-slate-500">
+                                Langkau baris jika Lajur {targetColumnLetter} sudah mempunyai nilai.
+                              </span>
+                            </span>
+                          </label>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="mt-4 text-xs text-slate-600">
+                        Mod tambah baris baharu akan mengekstrak kesemua {columns.length} lajur yang
+                        ditetapkan di &ldquo;Tetapan Lajur&rdquo; dan menambah baris baharu di
+                        bahagian bawah Google Sheet.
+                      </p>
+                    )}
+                  </div>
+
                   <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
                     {/* Drive Folder Panel */}
                     <div className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-6">
@@ -1050,7 +1544,7 @@ export default function App() {
                               Folder Sumber Google Drive
                             </h2>
                             <p className="mt-1 text-xs text-slate-500">
-                              Pilih folder yang menyimpan fail-fail dokumen PDF untuk diekstrak.
+                              Pilih folder yang menyimpan dokumen PDF hakmilik untuk disemak silang.
                             </p>
                           </div>
                           <FolderOpen className="h-5 w-5 shrink-0 text-amber-600" />
@@ -1131,7 +1625,8 @@ export default function App() {
                               Google Sheet Sasaran
                             </h2>
                             <p className="mt-1 text-xs text-slate-500">
-                              Pilih hamparan dan tab yang akan dikemaskini dengan data PDF.
+                              Pilih hamparan dan tab yang mengandungi Lajur {matchColumnLetter} dan
+                              Lajur {targetColumnLetter}.
                             </p>
                           </div>
                           <FileSpreadsheet className="h-5 w-5 shrink-0 text-emerald-700" />
@@ -1147,7 +1642,7 @@ export default function App() {
                                   </div>
                                   <div className="mt-0.5 text-xs text-slate-500 tabular-nums">
                                     {sheetHeaders.length > 0
-                                      ? `${sheetHeaders.length} lajur tajuk · ${sheetRows.length} baris sedia ada`
+                                      ? `${sheetHeaders.length} lajur · ${sheetRows.length} baris rekod`
                                       : 'Tab kosong (belum mempunyai tajuk lajur)'}
                                   </div>
                                 </div>
@@ -1182,8 +1677,8 @@ export default function App() {
                             </>
                           ) : (
                             <div className="text-sm text-slate-500">
-                              Tiada Google Sheet dipilih lagi. Anda boleh memilih hamparan sedia
-                              ada atau mencipta hamparan baharu.
+                              Tiada Google Sheet dipilih lagi. Klik &ldquo;Pilih / Cipta
+                              Sheet&rdquo; atau tampal pautan hamparan.
                             </div>
                           )}
                         </div>
@@ -1243,29 +1738,23 @@ export default function App() {
                   <div className="flex flex-col gap-4 rounded-xl border border-slate-200 bg-white p-6 sm:flex-row sm:items-center sm:justify-between">
                     <div>
                       <h3 className="text-sm font-semibold text-slate-900">
-                        Langkah Seterusnya: Semak Dokumen PDF & Lajur
+                        Langkah Seterusnya: Pilih & Proses Dokumen PDF
                       </h3>
                       <p className="mt-0.5 text-xs text-slate-500">
                         {selectedFolder && spreadsheet
-                          ? `Folder "${selectedFolder.name}" dan Sheet "${spreadsheet.title}" sedia digunakan.`
-                          : 'Pilih kedua-dua folder Google Drive dan Google Sheet sasaran untuk mula mengekstrak PDF.'}
+                          ? `Sedia memadankan PDF daripada "${selectedFolder.name}" ke Lajur ${matchColumnLetter} → ${targetColumnLetter} dalam "${spreadsheet.title}".`
+                          : 'Pilih folder Google Drive dan Google Sheet sasaran terlebih dahulu.'}
                       </p>
                     </div>
                     <div className="flex shrink-0 items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => setActiveSection('columns')}
-                        className="h-10 rounded-lg border border-slate-200 bg-white px-4 text-sm font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
-                      >
-                        Semak Lajur ({columns.length})
-                      </button>
-                      <button
-                        type="button"
                         onClick={() => setActiveSection('pdfs')}
                         disabled={!selectedFolder}
-                        className="h-10 rounded-lg bg-emerald-700 px-4 text-sm font-medium text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
+                        className="inline-flex h-10 items-center gap-2 rounded-lg bg-emerald-700 px-4 text-sm font-medium text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
                       >
-                        Lihat Senarai PDF
+                        <span>Lihat Senarai PDF</span>
+                        <ArrowRight className="h-4 w-4" />
                       </button>
                     </div>
                   </div>
@@ -1282,8 +1771,9 @@ export default function App() {
                         {selectedFolder ? `: ${selectedFolder.name}` : ''}
                       </h2>
                       <p className="mt-1 text-xs text-slate-500">
-                        Tandakan dokumen yang ingin dibaca dan klik &ldquo;Ekstrak Data PDF&rdquo;.
-                        Fail yang sudah direkodkan dalam Sheet ditanda secara automatik.
+                        {syncMode === 'crosscheck'
+                          ? `Tandakan fail PDF untuk mengekstrak ID Hakmilik Baru dan memadankan dengan Lajur ${matchColumnLetter} (${matchColumnHeaderName}).`
+                          : 'Tandakan dokumen yang ingin dibaca dan klik "Ekstrak Data PDF".'}
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1307,7 +1797,9 @@ export default function App() {
                           <Sparkles className="h-3.5 w-3.5" />
                         )}
                         <span>
-                          Ekstrak Data PDF ({selectedPdfList.length})
+                          {syncMode === 'crosscheck'
+                            ? `Ekstrak & Padan Lajur ${matchColumnLetter} (${selectedPdfList.length})`
+                            : `Ekstrak Data PDF (${selectedPdfList.length})`}
                         </span>
                       </button>
                     </div>
@@ -1332,7 +1824,7 @@ export default function App() {
                           ['all', 'Semua'],
                           ['pending', 'Belum Diproses'],
                           ['extracted', 'Diekstrak'],
-                          ['in_sheet', 'Dalam Sheet'],
+                          ['in_sheet', 'Selesai'],
                         ] as const
                       ).map(([val, label]) => (
                         <button
@@ -1424,12 +1916,12 @@ export default function App() {
                             <th className="w-28 px-3 py-2.5 text-right">Saiz</th>
                             <th className="w-32 px-3 py-2.5">Tarikh Ubah</th>
                             <th className="w-44 px-3 py-2.5">Status</th>
-                            <th className="w-32 px-4 py-2.5 text-right">Tindakan</th>
+                            <th className="w-36 px-4 py-2.5 text-right">Tindakan</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
                           {filteredPdfs.map((pdf) => {
-                            const inSheet = isPdfInSheet(pdf);
+                            const completed = isPdfAlreadyCompleted(pdf);
                             const exStatus = extractionStatusMap[pdf.id];
                             const isExtracting = exStatus?.state === 'extracting';
 
@@ -1496,15 +1988,15 @@ export default function App() {
                                       <AlertCircle className="h-3.5 w-3.5" />
                                       <span>Ralat Ekstrak</span>
                                     </span>
+                                  ) : completed ? (
+                                    <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700">
+                                      <CheckCircle2 className="h-3.5 w-3.5" />
+                                      <span>Dikemaskini di Sheet</span>
+                                    </span>
                                   ) : exStatus?.state === 'done' ? (
                                     <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700">
                                       <CheckCircle2 className="h-3.5 w-3.5" />
-                                      <span>Sedia di Pratonton</span>
-                                    </span>
-                                  ) : inSheet ? (
-                                    <span className="inline-flex items-center gap-1.5 font-medium text-slate-700">
-                                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-700" />
-                                      <span>Sudah di Sheet</span>
+                                      <span>Sedia di Padanan</span>
                                     </span>
                                   ) : (
                                     <span className="text-slate-500">Belum Diproses</span>
@@ -1536,11 +2028,14 @@ export default function App() {
                   <div className="flex flex-col gap-4 border-b border-slate-200 p-6 lg:flex-row lg:items-center lg:justify-between">
                     <div>
                       <h2 className="text-base font-semibold text-slate-900">
-                        Pratonton Data & Rekod Google Sheet
+                        {syncMode === 'crosscheck'
+                          ? `Padanan Lajur ${matchColumnLetter} → Lengkapkan Lajur ${targetColumnLetter}`
+                          : 'Pratonton Data & Rekod Google Sheet'}
                       </h2>
                       <p className="mt-1 text-xs text-slate-500">
-                        Sunting sebarang sel secara terus sebelum menekan butang kemas kini ke
-                        Google Sheet.
+                        {syncMode === 'crosscheck'
+                          ? `Semak padanan baris di Lajur ${matchColumnLetter} dan sahkan nilai ID Hakmilik Baru untuk ditulis ke Lajur ${targetColumnLetter}.`
+                          : 'Sunting sebarang sel secara terus sebelum menekan butang kemas kini ke Google Sheet.'}
                       </p>
                     </div>
 
@@ -1555,7 +2050,9 @@ export default function App() {
                               : 'text-slate-600 hover:text-slate-900'
                           }`}
                         >
-                          Data Baharu ({unsyncedRows.length})
+                          {syncMode === 'crosscheck'
+                            ? `Hasil Padanan (${unsyncedCrossCheckRows.length})`
+                            : `Data Baharu (${unsyncedAppendRows.length})`}
                         </button>
                         <button
                           type="button"
@@ -1575,133 +2072,416 @@ export default function App() {
                           <button
                             type="button"
                             onClick={handleExportCsv}
-                            disabled={unsyncedRows.length === 0}
+                            disabled={previewCount === 0}
                             className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
                           >
                             <Download className="h-3.5 w-3.5" />
                             <span>CSV</span>
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => setIsConfirmWriteOpen(true)}
-                            disabled={unsyncedRows.length === 0 || !spreadsheet || !selectedTab}
-                            className="inline-flex h-9 items-center gap-2 rounded-lg bg-emerald-700 px-4 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
-                          >
-                            <FileSpreadsheet className="h-3.5 w-3.5" />
-                            <span>Kemas Kini Google Sheet ({unsyncedRows.length})</span>
-                          </button>
+
+                          {syncMode === 'crosscheck' ? (
+                            <button
+                              type="button"
+                              onClick={() => setIsConfirmWriteOpen(true)}
+                              disabled={
+                                readyCrossCheckUpdates.length === 0 ||
+                                !spreadsheet ||
+                                !selectedTab
+                              }
+                              className="inline-flex h-9 items-center gap-2 rounded-lg bg-emerald-700 px-4 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
+                            >
+                              <FileSpreadsheet className="h-3.5 w-3.5" />
+                              <span>
+                                Lengkapkan Lajur {targetColumnLetter} ({readyCrossCheckUpdates.length})
+                              </span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setIsConfirmWriteOpen(true)}
+                              disabled={
+                                unsyncedAppendRows.length === 0 || !spreadsheet || !selectedTab
+                              }
+                              className="inline-flex h-9 items-center gap-2 rounded-lg bg-emerald-700 px-4 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
+                            >
+                              <FileSpreadsheet className="h-3.5 w-3.5" />
+                              <span>
+                                Kemas Kini Google Sheet ({unsyncedAppendRows.length})
+                              </span>
+                            </button>
+                          )}
                         </>
                       )}
                     </div>
                   </div>
 
                   {previewMode === 'new' ? (
-                    <>
-                      {!spreadsheet && (
-                        <div className="border-b border-amber-200 bg-amber-50 px-6 py-3 text-xs text-amber-800">
-                          Google Sheet sasaran belum dipilih. Pilih atau cipta Sheet di bahagian
-                          &ldquo;Sumber & Sasaran&rdquo; sebelum mengemas kini data.
-                        </div>
-                      )}
+                    syncMode === 'crosscheck' ? (
+                      <>
+                        {!spreadsheet && (
+                          <div className="border-b border-amber-200 bg-amber-50 px-6 py-3 text-xs text-amber-800">
+                            Google Sheet sasaran belum dipilih. Pilih Sheet di bahagian &ldquo;Sumber
+                            & Sasaran&rdquo; supaya padanan Lajur {matchColumnLetter} dapat dibuat.
+                          </div>
+                        )}
 
-                      {unsyncedRows.length === 0 ? (
-                        <div className="p-12 text-center">
-                          <p className="text-sm font-medium text-slate-800">
-                            Tiada baris baharu menunggu untuk dikemaskini
-                          </p>
-                          <p className="mt-1 text-xs text-slate-500">
-                            Pergi ke senarai PDF dan ekstrak dokumen untuk melihat hasil di sini,
-                            atau tambah entri manual.
-                          </p>
-                          <div className="mt-4 flex items-center justify-center gap-2">
+                        {unsyncedCrossCheckRows.length > 0 && (
+                          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 bg-slate-50/70 px-6 py-3">
+                            <div className="flex items-center gap-1 overflow-x-auto rounded-lg bg-slate-200/70 p-1">
+                              {(
+                                [
+                                  ['all', 'Semua'],
+                                  ['ready', `Sedia Isi Lajur ${targetColumnLetter}`],
+                                  ['unmatched', `Tiada Padanan ${matchColumnLetter}`],
+                                  ['filled', `Lajur ${targetColumnLetter} Terisi`],
+                                ] as const
+                              ).map(([val, label]) => (
+                                <button
+                                  key={val}
+                                  type="button"
+                                  onClick={() => setCrossCheckFilter(val)}
+                                  className={`rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
+                                    crossCheckFilter === val
+                                      ? 'bg-white text-slate-900 shadow-sm'
+                                      : 'text-slate-600 hover:text-slate-900'
+                                  }`}
+                                >
+                                  {label}
+                                </button>
+                              ))}
+                            </div>
+
+                            <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+                              <input
+                                type="checkbox"
+                                checked={skipExistingTarget}
+                                onChange={(e) => setSkipExistingTarget(e.target.checked)}
+                                className="h-4 w-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-700"
+                              />
+                              <span>Langkau baris yang Lajur {targetColumnLetter} sudah terisi</span>
+                            </label>
+                          </div>
+                        )}
+
+                        {unsyncedCrossCheckRows.length === 0 ? (
+                          <div className="p-12 text-center">
+                            <p className="text-sm font-medium text-slate-800">
+                              Tiada hasil semakan silang PDF menunggu kemas kini
+                            </p>
+                            <p className="mt-1 text-xs text-slate-500">
+                              Pilih dokumen PDF di &ldquo;Senarai PDF&rdquo; dan jalankan
+                              pengekstrakan untuk memadankan Lajur {matchColumnLetter} serta
+                              mendapatkan ID Hakmilik Baru bagi Lajur {targetColumnLetter}.
+                            </p>
                             <button
                               type="button"
                               onClick={() => setActiveSection('pdfs')}
-                              className="h-9 rounded-lg bg-emerald-700 px-4 text-xs font-medium text-white hover:bg-emerald-800"
+                              className="mt-4 h-9 rounded-lg bg-emerald-700 px-4 text-xs font-medium text-white hover:bg-emerald-800"
                             >
                               Buka Senarai PDF
                             </button>
-                            <button
-                              type="button"
-                              onClick={handleAddManualRow}
-                              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                            >
-                              <Plus className="h-3.5 w-3.5" />
-                              <span>Tambah Baris Manual</span>
-                            </button>
                           </div>
-                        </div>
-                      ) : (
-                        <>
-                          <div className="overflow-x-auto">
-                            <table className="w-full min-w-[900px] border-collapse text-left text-xs">
-                              <thead>
-                                <tr className="border-b border-slate-200 bg-slate-50 font-medium text-slate-600">
-                                  <th className="w-10 px-3 py-2.5 text-center">#</th>
-                                  {displayHeaders.map((header) => (
-                                    <th key={header} className="min-w-[140px] px-2.5 py-2.5">
-                                      {header}
+                        ) : (
+                          <>
+                            <div className="overflow-x-auto">
+                              <table className="w-full min-w-[1040px] border-collapse text-left text-xs">
+                                <thead>
+                                  <tr className="border-b border-slate-200 bg-slate-50 font-medium text-slate-600">
+                                    <th className="w-10 px-3 py-2.5 text-center">#</th>
+                                    <th className="w-56 px-3 py-2.5">Fail PDF & Bukti</th>
+                                    <th className="w-48 px-3 py-2.5">
+                                      Rujukan PDF (Lajur {matchColumnLetter})
                                     </th>
-                                  ))}
-                                  <th className="w-14 px-3 py-2.5 text-right">Padam</th>
-                                </tr>
-                              </thead>
-                              <tbody className="divide-y divide-slate-100">
-                                {unsyncedRows.map((row, idx) => (
-                                  <tr key={row.rowKey} className="hover:bg-slate-50/70">
-                                    <td className="px-3 py-2 text-center font-mono text-slate-400 tabular-nums">
-                                      {idx + 1}
-                                    </td>
-                                    {displayHeaders.map((header) => (
-                                      <td key={header} className="px-1.5 py-1.5">
-                                        <input
-                                          type="text"
-                                          value={row.values[header] ?? ''}
-                                          onChange={(e) =>
-                                            handleCellChange(row.rowKey, header, e.target.value)
-                                          }
-                                          className="h-8 w-full rounded border border-transparent bg-transparent px-2 text-xs text-slate-900 hover:border-slate-200 focus:border-emerald-700 focus:bg-white focus:outline-none"
-                                        />
-                                      </td>
-                                    ))}
-                                    <td className="px-3 py-1.5 text-right">
-                                      <button
-                                        type="button"
-                                        onClick={() => handleDeletePreviewRow(row.rowKey)}
-                                        className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600"
-                                        aria-label="Padam baris pratonton"
-                                      >
-                                        <Trash2 className="h-3.5 w-3.5" />
-                                      </button>
-                                    </td>
+                                    <th className="w-64 px-3 py-2.5">
+                                      Baris Dipadankan di Sheet (Lajur {matchColumnLetter})
+                                    </th>
+                                    <th className="w-36 px-3 py-2.5">
+                                      Semasa ({targetColumnLetter})
+                                    </th>
+                                    <th className="w-48 px-3 py-2.5">
+                                      ID Hakmilik Baru (Lajur {targetColumnLetter})
+                                    </th>
+                                    <th className="w-36 px-3 py-2.5">Status</th>
+                                    <th className="w-14 px-3 py-2.5 text-right">Padam</th>
                                   </tr>
-                                ))}
-                              </tbody>
-                            </table>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                  {filteredCrossCheckRows.map((row, idx) => {
+                                    const isMatched = row.matchedSheetRowNumber !== null;
+                                    const matchedRowArr = isMatched
+                                      ? sheetRows[row.matchedSheetRowNumber! - 2] ?? []
+                                      : [];
+                                    const currentTargetVal = isMatched
+                                      ? String(matchedRowArr[targetColIndex] ?? '').trim()
+                                      : '';
+                                    const isProtected =
+                                      isMatched &&
+                                      currentTargetVal.length > 0 &&
+                                      skipExistingTarget;
+                                    const hasNewId = row.newHakmilikId.trim().length > 0;
+
+                                    return (
+                                      <tr key={row.rowKey} className="hover:bg-slate-50/70 align-top">
+                                        <td className="px-3 py-3 text-center font-mono text-slate-400 tabular-nums">
+                                          {idx + 1}
+                                        </td>
+                                        <td className="px-3 py-2.5">
+                                          <div className="font-medium text-slate-900 break-words">
+                                            {row.fileName}
+                                          </div>
+                                          {row.evidence && (
+                                            <div className="mt-1 text-[11px] leading-snug text-slate-500">
+                                              {row.evidence}
+                                            </div>
+                                          )}
+                                        </td>
+                                        <td className="px-2.5 py-2.5">
+                                          <div className="flex gap-1">
+                                            <input
+                                              type="text"
+                                              value={row.extractedMatchValue}
+                                              onChange={(e) =>
+                                                handleUpdateCrossCheckRow(row.rowKey, {
+                                                  extractedMatchValue: e.target.value,
+                                                })
+                                              }
+                                              placeholder="Tiada rujukan"
+                                              className="h-8 w-full rounded border border-slate-200 bg-white px-2 text-xs text-slate-900 focus:border-emerald-700 focus:outline-none"
+                                            />
+                                            <button
+                                              type="button"
+                                              onClick={() => handleRematchRow(row)}
+                                              title="Padan semula dengan Lajur D"
+                                              className="h-8 shrink-0 rounded border border-slate-200 bg-white px-2 text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+                                            >
+                                              <RefreshCw className="h-3 w-3" />
+                                            </button>
+                                          </div>
+                                          {row.alternativeIdentifiers.length > 0 && (
+                                            <div className="mt-1 truncate text-[11px] text-slate-400">
+                                              Lain: {row.alternativeIdentifiers.slice(0, 3).join(', ')}
+                                            </div>
+                                          )}
+                                        </td>
+                                        <td className="px-2.5 py-2.5">
+                                          <select
+                                            value={row.matchedSheetRowNumber ?? ''}
+                                            onChange={(e) => {
+                                              const val = e.target.value;
+                                              const rowNum = val ? Number(val) : null;
+                                              handleUpdateCrossCheckRow(row.rowKey, {
+                                                matchedSheetRowNumber: rowNum,
+                                                matchedReason: rowNum
+                                                  ? `Dipilih secara manual (Baris ${rowNum})`
+                                                  : `Tiada padanan dipilih`,
+                                              });
+                                            }}
+                                            className="h-8 w-full rounded border border-slate-200 bg-white px-2 text-xs text-slate-900 focus:border-emerald-700 focus:outline-none"
+                                          >
+                                            <option value="">-- Tiada padanan (Pilih baris) --</option>
+                                            {sheetRowOptions.map((opt) => (
+                                              <option key={opt.rowNumber} value={opt.rowNumber}>
+                                                Baris {opt.rowNumber} — {opt.matchVal || '(kosong)'}
+                                              </option>
+                                            ))}
+                                          </select>
+                                          <div className="mt-1 text-[11px] text-slate-500">
+                                            {row.matchedReason}
+                                          </div>
+                                        </td>
+                                        <td className="px-3 py-3 font-mono text-slate-600">
+                                          {isMatched ? (
+                                            currentTargetVal || (
+                                              <span className="text-slate-400">(kosong)</span>
+                                            )
+                                          ) : (
+                                            <span className="text-slate-300">-</span>
+                                          )}
+                                        </td>
+                                        <td className="px-2.5 py-2.5">
+                                          <input
+                                            type="text"
+                                            value={row.newHakmilikId}
+                                            onChange={(e) =>
+                                              handleUpdateCrossCheckRow(row.rowKey, {
+                                                newHakmilikId: e.target.value,
+                                              })
+                                            }
+                                            placeholder="ID Hakmilik Baru..."
+                                            className="h-8 w-full rounded border border-slate-200 bg-white px-2 font-mono text-xs font-medium text-emerald-900 focus:border-emerald-700 focus:outline-none"
+                                          />
+                                        </td>
+                                        <td className="px-3 py-3">
+                                          {!isMatched ? (
+                                            <span className="inline-flex items-center gap-1 font-medium text-amber-700">
+                                              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                                              <span>Tiada Padanan</span>
+                                            </span>
+                                          ) : !hasNewId ? (
+                                            <span className="inline-flex items-center gap-1 font-medium text-red-700">
+                                              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                                              <span>ID Baru Kosong</span>
+                                            </span>
+                                          ) : isProtected ? (
+                                            <span className="inline-flex items-center gap-1 font-medium text-slate-600">
+                                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                                              <span>Dilangkau (Terisi)</span>
+                                            </span>
+                                          ) : (
+                                            <span className="inline-flex items-center gap-1 font-medium text-emerald-700">
+                                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                                              <span>
+                                                Sedia ({targetColumnLetter}
+                                                {row.matchedSheetRowNumber})
+                                              </span>
+                                            </span>
+                                          )}
+                                        </td>
+                                        <td className="px-3 py-2.5 text-right">
+                                          <button
+                                            type="button"
+                                            onClick={() => handleDeleteCrossCheckRow(row.rowKey)}
+                                            className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                                            aria-label="Padam baris padanan"
+                                          >
+                                            <Trash2 className="h-3.5 w-3.5" />
+                                          </button>
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                            <div className="flex items-center justify-between border-t border-slate-100 bg-slate-50 px-6 py-3">
+                              <span className="text-xs text-slate-600 tabular-nums">
+                                {readyCrossCheckUpdates.length} daripada{' '}
+                                {unsyncedCrossCheckRows.length} rekod sedia untuk ditulis ke Lajur{' '}
+                                {targetColumnLetter}.
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setCrossCheckRows((prev) => prev.filter((r) => r.synced))
+                                }
+                                className="text-xs font-medium text-red-700 hover:underline"
+                              >
+                                Kosongkan Semua Pratonton
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </>
+                    ) : (
+                      /* Append Mode Preview */
+                      <>
+                        {!spreadsheet && (
+                          <div className="border-b border-amber-200 bg-amber-50 px-6 py-3 text-xs text-amber-800">
+                            Google Sheet sasaran belum dipilih. Pilih atau cipta Sheet di bahagian
+                            &ldquo;Sumber & Sasaran&rdquo; sebelum mengemas kini data.
                           </div>
-                          <div className="flex items-center justify-between border-t border-slate-100 bg-slate-50 px-6 py-3">
-                            <button
-                              type="button"
-                              onClick={handleAddManualRow}
-                              className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 hover:text-slate-900"
-                            >
-                              <Plus className="h-3.5 w-3.5" />
-                              <span>Tambah Baris Manual</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setExtractedRows((prev) => prev.filter((r) => r.synced))
-                              }
-                              className="text-xs font-medium text-red-700 hover:underline"
-                            >
-                              Kosongkan Semua Pratonton
-                            </button>
+                        )}
+
+                        {unsyncedAppendRows.length === 0 ? (
+                          <div className="p-12 text-center">
+                            <p className="text-sm font-medium text-slate-800">
+                              Tiada baris baharu menunggu untuk dikemaskini
+                            </p>
+                            <p className="mt-1 text-xs text-slate-500">
+                              Pergi ke senarai PDF dan ekstrak dokumen untuk melihat hasil di sini,
+                              atau tambah entri manual.
+                            </p>
+                            <div className="mt-4 flex items-center justify-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setActiveSection('pdfs')}
+                                className="h-9 rounded-lg bg-emerald-700 px-4 text-xs font-medium text-white hover:bg-emerald-800"
+                              >
+                                Buka Senarai PDF
+                              </button>
+                              <button
+                                type="button"
+                                onClick={handleAddManualRow}
+                                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                              >
+                                <Plus className="h-3.5 w-3.5" />
+                                <span>Tambah Baris Manual</span>
+                              </button>
+                            </div>
                           </div>
-                        </>
-                      )}
-                    </>
+                        ) : (
+                          <>
+                            <div className="overflow-x-auto">
+                              <table className="w-full min-w-[900px] border-collapse text-left text-xs">
+                                <thead>
+                                  <tr className="border-b border-slate-200 bg-slate-50 font-medium text-slate-600">
+                                    <th className="w-10 px-3 py-2.5 text-center">#</th>
+                                    {displayHeaders.map((header) => (
+                                      <th key={header} className="min-w-[140px] px-2.5 py-2.5">
+                                        {header}
+                                      </th>
+                                    ))}
+                                    <th className="w-14 px-3 py-2.5 text-right">Padam</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                  {unsyncedAppendRows.map((row, idx) => (
+                                    <tr key={row.rowKey} className="hover:bg-slate-50/70">
+                                      <td className="px-3 py-2 text-center font-mono text-slate-400 tabular-nums">
+                                        {idx + 1}
+                                      </td>
+                                      {displayHeaders.map((header) => (
+                                        <td key={header} className="px-1.5 py-1.5">
+                                          <input
+                                            type="text"
+                                            value={row.values[header] ?? ''}
+                                            onChange={(e) =>
+                                              handleCellChange(row.rowKey, header, e.target.value)
+                                            }
+                                            className="h-8 w-full rounded border border-transparent bg-transparent px-2 text-xs text-slate-900 hover:border-slate-200 focus:border-emerald-700 focus:bg-white focus:outline-none"
+                                          />
+                                        </td>
+                                      ))}
+                                      <td className="px-3 py-1.5 text-right">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleDeletePreviewRow(row.rowKey)}
+                                          className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                                          aria-label="Padam baris pratonton"
+                                        >
+                                          <Trash2 className="h-3.5 w-3.5" />
+                                        </button>
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                            <div className="flex items-center justify-between border-t border-slate-100 bg-slate-50 px-6 py-3">
+                              <button
+                                type="button"
+                                onClick={handleAddManualRow}
+                                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 hover:text-slate-900"
+                              >
+                                <Plus className="h-3.5 w-3.5" />
+                                <span>Tambah Baris Manual</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExtractedRows((prev) => prev.filter((r) => r.synced))
+                                }
+                                className="text-xs font-medium text-red-700 hover:underline"
+                              >
+                                Kosongkan Semua Pratonton
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </>
+                    )
                   ) : (
+                    /* LIVE GOOGLE SHEET VIEWER */
                     <>
                       {!spreadsheet ? (
                         <div className="p-12 text-center text-sm text-slate-500">
@@ -1714,53 +2494,127 @@ export default function App() {
                         </div>
                       ) : sheetHeaders.length === 0 && sheetRows.length === 0 ? (
                         <div className="p-12 text-center text-sm text-slate-500">
-                          Tab &ldquo;{selectedTab}&rdquo; masih kosong. Apabila anda mengemas kini
-                          baris baharu, tajuk lajur akan ditulis secara automatik.
+                          Tab &ldquo;{selectedTab}&rdquo; masih kosong.
                         </div>
                       ) : (
-                        <div className="overflow-x-auto">
-                          <table className="w-full min-w-[800px] border-collapse text-left text-xs">
-                            <thead>
-                              <tr className="border-b border-slate-200 bg-slate-50 font-medium text-slate-600">
-                                <th className="w-12 px-3 py-2.5 text-center">#</th>
-                                {sheetHeaders.map((h, i) => (
-                                  <th key={`${h}_${i}`} className="min-w-[130px] px-3 py-2.5">
-                                    {h || `Lajur ${i + 1}`}
-                                  </th>
-                                ))}
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-100">
-                              {sheetRows.length === 0 ? (
-                                <tr>
-                                  <td
-                                    colSpan={sheetHeaders.length + 1}
-                                    className="px-6 py-10 text-center text-slate-500"
-                                  >
-                                    Tiada baris rekod di bawah tajuk lajur lagi.
-                                  </td>
+                        <>
+                          {syncMode === 'crosscheck' && (
+                            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 bg-slate-50/70 px-6 py-3 text-xs">
+                              <div className="text-slate-600">
+                                Lajur rujukan: <span className="font-mono font-semibold text-slate-900">{matchColumnLetter}</span> ({matchColumnHeaderName}) · Lajur sasaran:{' '}
+                                <span className="font-mono font-semibold text-emerald-800">{targetColumnLetter}</span> ({targetColumnHeaderName})
+                              </div>
+                              <label className="flex cursor-pointer items-center gap-2 text-slate-700">
+                                <input
+                                  type="checkbox"
+                                  checked={sheetEmptyTargetOnly}
+                                  onChange={(e) => setSheetEmptyTargetOnly(e.target.checked)}
+                                  className="h-4 w-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-700"
+                                />
+                                <span>
+                                  Tunjuk baris Lajur {targetColumnLetter} kosong sahaja ({emptyTargetRowCount})
+                                </span>
+                              </label>
+                            </div>
+                          )}
+
+                          <div className="overflow-x-auto">
+                            <table className="w-full min-w-[800px] border-collapse text-left text-xs">
+                              <thead>
+                                <tr className="border-b border-slate-200 bg-slate-50 font-medium text-slate-600">
+                                  <th className="w-14 px-3 py-2.5 text-center">Baris</th>
+                                  {Array.from(
+                                    {
+                                      length: Math.max(
+                                        sheetHeaders.length,
+                                        syncMode === 'crosscheck' ? targetColIndex + 1 : 0
+                                      ),
+                                    },
+                                    (_, i) => {
+                                      const colLet = indexToColumnLetter(i);
+                                      const isMatch =
+                                        syncMode === 'crosscheck' && i === matchColIndex;
+                                      const isTarget =
+                                        syncMode === 'crosscheck' && i === targetColIndex;
+                                      return (
+                                        <th
+                                          key={`${colLet}_${i}`}
+                                          className={`min-w-[130px] px-3 py-2.5 ${
+                                            isTarget
+                                              ? 'bg-emerald-50 text-emerald-900'
+                                              : isMatch
+                                              ? 'bg-amber-50 text-amber-900'
+                                              : ''
+                                          }`}
+                                        >
+                                          <span className="font-mono text-[11px] opacity-75 mr-1">
+                                            [{colLet}]
+                                          </span>
+                                          {sheetHeaders[i] || `Lajur ${colLet}`}
+                                        </th>
+                                      );
+                                    }
+                                  )}
                                 </tr>
-                              ) : (
-                                sheetRows.map((row, rIdx) => (
-                                  <tr key={rIdx} className="hover:bg-slate-50/60">
-                                    <td className="px-3 py-2 text-center font-mono text-slate-400 tabular-nums">
-                                      {rIdx + 1}
+                              </thead>
+                              <tbody className="divide-y divide-slate-100">
+                                {displayedSheetRows.length === 0 ? (
+                                  <tr>
+                                    <td
+                                      colSpan={
+                                        Math.max(
+                                          sheetHeaders.length,
+                                          syncMode === 'crosscheck' ? targetColIndex + 1 : 0
+                                        ) + 1
+                                      }
+                                      className="px-6 py-10 text-center text-slate-500"
+                                    >
+                                      Tiada baris rekod sepadan dengan penapis ini.
                                     </td>
-                                    {sheetHeaders.map((_, cIdx) => (
-                                      <td
-                                        key={cIdx}
-                                        className="max-w-[260px] truncate px-3 py-2 text-slate-800"
-                                        title={row[cIdx] ?? ''}
-                                      >
-                                        {row[cIdx] ?? ''}
-                                      </td>
-                                    ))}
                                   </tr>
-                                ))
-                              )}
-                            </tbody>
-                          </table>
-                        </div>
+                                ) : (
+                                  displayedSheetRows.map(({ row, rowNumber }) => (
+                                    <tr key={rowNumber} className="hover:bg-slate-50/60">
+                                      <td className="px-3 py-2 text-center font-mono text-slate-400 tabular-nums">
+                                        {rowNumber}
+                                      </td>
+                                      {Array.from(
+                                        {
+                                          length: Math.max(
+                                            sheetHeaders.length,
+                                            syncMode === 'crosscheck' ? targetColIndex + 1 : 0
+                                          ),
+                                        },
+                                        (_, cIdx) => {
+                                          const isTarget =
+                                            syncMode === 'crosscheck' && cIdx === targetColIndex;
+                                          const isMatch =
+                                            syncMode === 'crosscheck' && cIdx === matchColIndex;
+                                          const cellVal = row[cIdx] ?? '';
+                                          return (
+                                            <td
+                                              key={cIdx}
+                                              className={`max-w-[260px] truncate px-3 py-2 ${
+                                                isTarget
+                                                  ? 'bg-emerald-50/40 font-mono font-medium text-emerald-900'
+                                                  : isMatch
+                                                  ? 'bg-amber-50/40 font-medium text-slate-900'
+                                                  : 'text-slate-800'
+                                              }`}
+                                              title={cellVal}
+                                            >
+                                              {cellVal}
+                                            </td>
+                                          );
+                                        }
+                                      )}
+                                    </tr>
+                                  ))
+                                )}
+                              </tbody>
+                            </table>
+                          </div>
+                        </>
                       )}
                     </>
                   )}
@@ -1769,13 +2623,81 @@ export default function App() {
 
               {/* SECTION 4: COLUMN SETTINGS */}
               {activeSection === 'columns' && (
-                <ColumnConfigPanel
-                  columns={columns}
-                  sheetHeaders={sheetHeaders}
-                  customInstructions={customInstructions}
-                  onChangeColumns={setColumns}
-                  onChangeCustomInstructions={setCustomInstructions}
-                />
+                <div className="space-y-6">
+                  {syncMode === 'crosscheck' && (
+                    <div className="rounded-xl border border-slate-200 bg-white p-6">
+                      <h2 className="text-base font-semibold text-slate-900">
+                        Tetapan Semakan Silang (Lajur {matchColumnLetter} → Lajur{' '}
+                        {targetColumnLetter})
+                      </h2>
+                      <p className="mt-1 text-xs text-slate-500">
+                        Konfigurasikan lajur rujukan, lajur sasaran ID Hakmilik Baru, serta arahan
+                        tambahan untuk pembacaan dokumen PDF.
+                      </p>
+
+                      <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
+                        <div>
+                          <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                            Huruf Lajur Cross-Check dalam Google Sheet
+                          </label>
+                          <input
+                            type="text"
+                            value={matchColumnLetter}
+                            onChange={(e) =>
+                              setMatchColumnLetter(sanitizeColumnLetter(e.target.value, 'D'))
+                            }
+                            maxLength={3}
+                            className="h-10 w-full rounded-lg border border-slate-200 px-3 font-mono text-sm uppercase text-slate-900 focus:border-emerald-700 focus:outline-none"
+                          />
+                          <p className="mt-1 text-xs text-slate-500">
+                            Tajuk semasa dalam Sheet: {matchColumnHeaderName}
+                          </p>
+                        </div>
+
+                        <div>
+                          <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                            Huruf Lajur Sasaran Kemaskini (ID Hakmilik Baru)
+                          </label>
+                          <input
+                            type="text"
+                            value={targetColumnLetter}
+                            onChange={(e) =>
+                              setTargetColumnLetter(sanitizeColumnLetter(e.target.value, 'U'))
+                            }
+                            maxLength={3}
+                            className="h-10 w-full rounded-lg border border-slate-200 px-3 font-mono text-sm uppercase text-slate-900 focus:border-emerald-700 focus:outline-none"
+                          />
+                          <p className="mt-1 text-xs text-slate-500">
+                            Tajuk semasa dalam Sheet: {targetColumnHeaderName}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="mt-5">
+                        <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                          Arahan Tambahan Pengekstrakan PDF (Pilihan)
+                        </label>
+                        <textarea
+                          value={customInstructions}
+                          onChange={(e) => setCustomInstructions(e.target.value)}
+                          rows={3}
+                          placeholder="Contoh: Rujukan Lajur D ialah No. Lot atau No. Hakmilik Lama; ID Hakmilik Baru biasanya terletak di bahagian atas kanan geran (format GRN / HSM / PN)."
+                          className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-700 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {syncMode === 'append' && (
+                    <ColumnConfigPanel
+                      columns={columns}
+                      sheetHeaders={sheetHeaders}
+                      customInstructions={customInstructions}
+                      onChangeColumns={setColumns}
+                      onChangeCustomInstructions={setCustomInstructions}
+                    />
+                  )}
+                </div>
               )}
             </div>
           </div>
@@ -1805,11 +2727,16 @@ export default function App() {
 
       <ConfirmSheetWriteModal
         isOpen={isConfirmWriteOpen}
+        mode={syncMode}
         spreadsheetTitle={spreadsheet?.title ?? ''}
         sheetTabName={selectedTab}
-        rowsToWrite={unsyncedRows}
+        rowsToWrite={unsyncedAppendRows}
         willWriteHeaders={sheetHeaders.length === 0}
         columnNames={displayHeaders}
+        matchColumnLetter={matchColumnLetter}
+        targetColumnLetter={targetColumnLetter}
+        targetColumnHeader={targetColumnHeaderName}
+        cellUpdates={readyCrossCheckUpdates}
         isSubmitting={isWritingSheet}
         onCancel={() => setIsConfirmWriteOpen(false)}
         onConfirm={() => void handleConfirmWriteToSheet()}

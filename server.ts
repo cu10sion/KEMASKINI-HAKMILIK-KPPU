@@ -21,10 +21,16 @@ interface ColumnSpec {
 }
 
 interface ExtractRequestBody {
+  mode?: unknown;
   fileId?: unknown;
   fileName?: unknown;
   columns?: unknown;
   customInstructions?: unknown;
+  matchColumnLetter?: unknown;
+  matchColumnHeader?: unknown;
+  targetColumnLetter?: unknown;
+  targetColumnHeader?: unknown;
+  sampleMatchValues?: unknown;
 }
 
 function getGeminiClient(): GoogleGenAI {
@@ -46,6 +52,59 @@ function isValidDriveFileId(id: string): boolean {
   return /^[a-zA-Z0-9_-]{8,128}$/.test(id);
 }
 
+async function downloadDrivePdfBase64(
+  fileId: string,
+  authHeader: string
+): Promise<{ base64Pdf?: string; errorStatus?: number; errorMessage?: string }> {
+  const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
+  const driveRes = await fetch(driveUrl, {
+    headers: {
+      Authorization: authHeader,
+    },
+  });
+
+  if (driveRes.status === 401 || driveRes.status === 403) {
+    return {
+      errorStatus: driveRes.status,
+      errorMessage: 'Sesi Google telah tamat tempoh atau tiada kebenaran membaca fail PDF ini.',
+    };
+  }
+
+  if (!driveRes.ok) {
+    const errText = await driveRes.text();
+    return {
+      errorStatus: driveRes.status,
+      errorMessage: `Gagal memuat turun fail daripada Google Drive (${driveRes.status}): ${errText.slice(0, 200)}`,
+    };
+  }
+
+  const contentLengthHeader = driveRes.headers.get('content-length');
+  if (contentLengthHeader && Number(contentLengthHeader) > MAX_PDF_BYTES) {
+    return {
+      errorStatus: 413,
+      errorMessage: 'Saiz fail PDF melebihi had 20 MB untuk pemprosesan terus.',
+    };
+  }
+
+  const arrayBuffer = await driveRes.arrayBuffer();
+  if (arrayBuffer.byteLength === 0) {
+    return {
+      errorStatus: 400,
+      errorMessage: 'Fail PDF yang dimuat turun kosong.',
+    };
+  }
+  if (arrayBuffer.byteLength > MAX_PDF_BYTES) {
+    return {
+      errorStatus: 413,
+      errorMessage: 'Saiz fail PDF melebihi had 20 MB untuk pemprosesan terus.',
+    };
+  }
+
+  return {
+    base64Pdf: Buffer.from(arrayBuffer).toString('base64'),
+  };
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
@@ -62,6 +121,7 @@ async function startServer() {
     }
 
     const body = req.body as ExtractRequestBody;
+    const mode = body.mode === 'crosscheck' ? 'crosscheck' : 'append';
     const fileId = typeof body.fileId === 'string' ? body.fileId.trim() : '';
     const fileName = typeof body.fileName === 'string' ? body.fileName.trim() : 'dokumen.pdf';
     const customInstructions =
@@ -72,78 +132,207 @@ async function startServer() {
       return;
     }
 
-    if (!Array.isArray(body.columns) || body.columns.length === 0 || body.columns.length > 40) {
-      res.status(400).json({ error: 'Senarai lajur Google Sheet diperlukan (1 hingga 40 lajur).' });
-      return;
-    }
-
-    const columns: ColumnSpec[] = body.columns
-      .filter((col): col is ColumnSpec => Boolean(col && typeof (col as ColumnSpec).name === 'string'))
-      .map((col) => ({
-        name: col.name.trim(),
-        description: typeof col.description === 'string' ? col.description.trim() : '',
-        isSystem: Boolean(col.isSystem),
-      }))
-      .filter((col) => col.name.length > 0);
-
-    if (columns.length === 0) {
-      res.status(400).json({ error: 'Tiada nama lajur yang sah diberikan.' });
-      return;
-    }
-
     try {
-      // 1. Download PDF bytes from Google Drive using the caller's Bearer token
-      const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
-      const driveRes = await fetch(driveUrl, {
-        headers: {
-          Authorization: authHeader,
-        },
-      });
-
-      if (driveRes.status === 401 || driveRes.status === 403) {
-        res.status(driveRes.status).json({
-          error: 'Sesi Google telah tamat tempoh atau tiada kebenaran membaca fail PDF ini.',
+      const downloadResult = await downloadDrivePdfBase64(fileId, authHeader);
+      if (downloadResult.errorStatus || !downloadResult.base64Pdf) {
+        res.status(downloadResult.errorStatus ?? 500).json({
+          error: downloadResult.errorMessage ?? 'Gagal memuat turun fail PDF.',
         });
         return;
       }
 
-      if (!driveRes.ok) {
-        const errText = await driveRes.text();
-        res.status(driveRes.status).json({
-          error: `Gagal memuat turun fail daripada Google Drive (${driveRes.status}): ${errText.slice(0, 200)}`,
+      const ai = getGeminiClient();
+
+      // Mode 1: Cross-check Column D & extract ID Hakmilik Baru for Column U
+      if (mode === 'crosscheck') {
+        const matchColumnLetter =
+          typeof body.matchColumnLetter === 'string' && body.matchColumnLetter.trim()
+            ? body.matchColumnLetter.trim().toUpperCase()
+            : 'D';
+        const matchColumnHeader =
+          typeof body.matchColumnHeader === 'string' && body.matchColumnHeader.trim()
+            ? body.matchColumnHeader.trim()
+            : `Lajur ${matchColumnLetter}`;
+        const targetColumnLetter =
+          typeof body.targetColumnLetter === 'string' && body.targetColumnLetter.trim()
+            ? body.targetColumnLetter.trim().toUpperCase()
+            : 'U';
+        const targetColumnHeader =
+          typeof body.targetColumnHeader === 'string' && body.targetColumnHeader.trim()
+            ? body.targetColumnHeader.trim()
+            : `ID Hakmilik Baru (Lajur ${targetColumnLetter})`;
+
+        const sampleMatchValues = Array.isArray(body.sampleMatchValues)
+          ? body.sampleMatchValues
+              .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+              .slice(0, 150)
+          : [];
+
+        const sampleSection =
+          sampleMatchValues.length > 0
+            ? [
+                `Contoh/senarai nilai rujukan sedia ada dalam Lajur ${matchColumnLetter} ("${matchColumnHeader}") di Google Sheet (gunakan format yang sepadan jika ditemui dalam dokumen PDF):`,
+                sampleMatchValues.slice(0, 40).join(' | '),
+              ].join('\n')
+            : '';
+
+        const promptText = [
+          `Anda ialah pakar semakan silang (cross-check) dokumen hakmilik tanah dan rekod rasmi KPPU.`,
+          `Nama fail PDF: "${fileName}"`,
+          ``,
+          `Tugas anda:`,
+          `1. Baca keseluruhan dokumen PDF ini (termasuk teks, jadual, dan halaman imbasan).`,
+          `2. Kenal pasti nilai rujukan untuk dipadankan dengan Lajur ${matchColumnLetter} ("${matchColumnHeader}") di dalam Google Sheet (contohnya nombor hakmilik lama, nombor lot/PT, nombor fail, atau pengenal utama yang sepadan dengan Lajur ${matchColumnLetter}).`,
+          `3. Ekstrak "ID Hakmilik Baru" (${targetColumnHeader}) daripada dokumen PDF untuk diisikan ke dalam Lajur ${targetColumnLetter}.`,
+          `4. Jika satu dokumen PDF mengandungi beberapa rekod/hakmilik berbeza dalam jadual, kembalikan setiap pasangan padanan dalam senarai "matches". Jika hanya satu dokumen/hakmilik utama, kembalikan 1 item.`,
+          ``,
+          sampleSection,
+          customInstructions ? `Arahan tambahan pengguna: ${customInstructions}` : '',
+          ``,
+          `Peraturan ketat:`,
+          `- Jangan sekali-kali mereka atau mengagak ID Hakmilik Baru atau nilai padanan. Jika tiada dalam dokumen, pulangkan rentetan kosong "".`,
+          `- Kekalkan ejaan dan nombor tepat seperti tercatat pada dokumen.`,
+          `- Sertakan "alternativeIdentifiers" (sebarang nombor lot, nombor hakmilik lama, atau rujukan lain pada dokumen) untuk membantu pemadanan tepat jika format Lajur ${matchColumnLetter} sedikit berbeza.`,
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        const response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: 'application/pdf',
+                  data: downloadResult.base64Pdf,
+                },
+              },
+              {
+                text: promptText,
+              },
+            ],
+          },
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                documentSummary: {
+                  type: Type.STRING,
+                  description: 'Ringkasan ringkas dokumen PDF dalam 1 ayat Bahasa Melayu.',
+                },
+                matches: {
+                  type: Type.ARRAY,
+                  description: 'Senarai pasangan data rujukan dan ID Hakmilik Baru daripada PDF.',
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      matchValue: {
+                        type: Type.STRING,
+                        description: `Nilai utama daripada PDF yang sepadan dengan Lajur ${matchColumnLetter} (${matchColumnHeader}).`,
+                      },
+                      alternativeIdentifiers: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                        description:
+                          'Senarai nombor rujukan lain pada dokumen (seperti No. Lot, No. PT, atau No. Hakmilik Lama) untuk semakan silang tambahan.',
+                      },
+                      newHakmilikId: {
+                        type: Type.STRING,
+                        description: `ID Hakmilik Baru daripada PDF untuk diisi ke dalam Lajur ${targetColumnLetter}.`,
+                      },
+                      evidence: {
+                        type: Type.STRING,
+                        description:
+                          'Petikan ringkas daripada dokumen yang menunjukkan nilai rujukan dan ID Hakmilik Baru tersebut.',
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        });
+
+        const rawText = (response.text ?? '{}').trim();
+        let parsed: {
+          documentSummary?: string;
+          matches?: Array<{
+            matchValue?: unknown;
+            alternativeIdentifiers?: unknown;
+            newHakmilikId?: unknown;
+            evidence?: unknown;
+          }>;
+        } = {};
+
+        try {
+          parsed = JSON.parse(rawText) as typeof parsed;
+        } catch {
+          res.status(502).json({
+            error: 'Jawapan model AI tidak berada dalam format JSON yang sah.',
+          });
+          return;
+        }
+
+        const rawMatches =
+          Array.isArray(parsed.matches) && parsed.matches.length > 0 ? parsed.matches : [{}];
+
+        const matches = rawMatches.map((m) => ({
+          matchValue:
+            typeof m.matchValue === 'string' ? m.matchValue.trim() : String(m.matchValue ?? '').trim(),
+          alternativeIdentifiers: Array.isArray(m.alternativeIdentifiers)
+            ? m.alternativeIdentifiers
+                .map((x) => String(x ?? '').trim())
+                .filter((x) => x.length > 0)
+            : [],
+          newHakmilikId:
+            typeof m.newHakmilikId === 'string'
+              ? m.newHakmilikId.trim()
+              : String(m.newHakmilikId ?? '').trim(),
+          evidence:
+            typeof m.evidence === 'string' ? m.evidence.trim() : String(m.evidence ?? '').trim(),
+        }));
+
+        res.json({
+          mode: 'crosscheck',
+          fileId,
+          fileName,
+          documentSummary:
+            typeof parsed.documentSummary === 'string' && parsed.documentSummary.trim()
+              ? parsed.documentSummary.trim()
+              : `Semakan silang selesai untuk ${fileName}.`,
+          matches,
         });
         return;
       }
 
-      const contentLengthHeader = driveRes.headers.get('content-length');
-      if (contentLengthHeader && Number(contentLengthHeader) > MAX_PDF_BYTES) {
-        res.status(413).json({
-          error: 'Saiz fail PDF melebihi had 20 MB untuk pemprosesan terus.',
-        });
+      // Mode 2: Standard multi-column row append extraction
+      if (!Array.isArray(body.columns) || body.columns.length === 0 || body.columns.length > 40) {
+        res.status(400).json({ error: 'Senarai lajur Google Sheet diperlukan (1 hingga 40 lajur).' });
         return;
       }
 
-      const arrayBuffer = await driveRes.arrayBuffer();
-      if (arrayBuffer.byteLength === 0) {
-        res.status(400).json({ error: 'Fail PDF yang dimuat turun kosong.' });
-        return;
-      }
-      if (arrayBuffer.byteLength > MAX_PDF_BYTES) {
-        res.status(413).json({
-          error: 'Saiz fail PDF melebihi had 20 MB untuk pemprosesan terus.',
-        });
+      const columns: ColumnSpec[] = body.columns
+        .filter((col): col is ColumnSpec => Boolean(col && typeof (col as ColumnSpec).name === 'string'))
+        .map((col) => ({
+          name: col.name.trim(),
+          description: typeof col.description === 'string' ? col.description.trim() : '',
+          isSystem: Boolean(col.isSystem),
+        }))
+        .filter((col) => col.name.length > 0);
+
+      if (columns.length === 0) {
+        res.status(400).json({ error: 'Tiada nama lajur yang sah diberikan.' });
         return;
       }
 
-      const base64Pdf = Buffer.from(arrayBuffer).toString('base64');
-
-      // 2. Build dynamic schema for non-system columns
       const extractableColumns = columns
         .map((col, idx) => ({ col, key: `col_${idx}` }))
         .filter((item) => !item.col.isSystem);
 
       if (extractableColumns.length === 0) {
         res.json({
+          mode: 'append',
           fileId,
           fileName,
           documentSummary: 'Tiada lajur pengekstrakan AI dikonfigurasi; hanya lajur sistem diisi.',
@@ -166,7 +355,6 @@ async function startServer() {
         fieldGuideLines.push(`- ${item.key}: "${desc}"`);
       }
 
-      const ai = getGeminiClient();
       const promptText = [
         `Anda ialah pakar pengekstrakan data dokumen PDF rasmi (termasuk dokumen hakmilik tanah, surat rasmi, invois, resit, atau jadual imbasan).`,
         `Nama fail PDF: "${fileName}"`,
@@ -178,8 +366,8 @@ async function startServer() {
         ``,
         `Peraturan penting:`,
         `1. Hanya ekstrak maklumat yang benar-benar wujud dalam dokumen. Jika sesuatu medan tiada dalam dokumen, kembalikan rentetan kosong "". Jangan reka atau agak data.`,
-        `2. Jika dokumen mempunyai satu rekod utama (contohnya satu geran hakmilik atau satu invois), kembalikan 1 item dalam senarai "rows".`,
-        `3. Jika dokumen mengandungi jadual dengan beberapa baris rekod berbeza yang sepatutnya menjadi baris berasingan dalam Google Sheet, kembalikan setiap baris dalam "rows".`,
+        `2. Jika dokumen mempunyai satu rekod utama, kembalikan 1 item dalam senarai "rows".`,
+        `3. Jika dokumen mengandungi jadual dengan beberapa baris rekod berbeza, kembalikan setiap baris dalam "rows".`,
         `4. Kekalkan ejaan nama, nombor hakmilik, nombor lot, dan amaun dengan tepat seperti dalam dokumen.`,
       ]
         .filter(Boolean)
@@ -192,7 +380,7 @@ async function startServer() {
             {
               inlineData: {
                 mimeType: 'application/pdf',
-                data: base64Pdf,
+                data: downloadResult.base64Pdf,
               },
             },
             {
@@ -247,6 +435,7 @@ async function startServer() {
       });
 
       res.json({
+        mode: 'append',
         fileId,
         fileName,
         documentSummary:

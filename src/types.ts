@@ -34,6 +34,8 @@ export interface SpreadsheetMetadata {
 
 export type SystemFieldKey = 'none' | 'fileName' | 'fileId' | 'updatedAt';
 
+export type SyncMode = 'crosscheck' | 'append';
+
 export interface ColumnDefinition {
   id: string;
   name: string;
@@ -47,6 +49,20 @@ export interface ExtractedRow {
   fileName: string;
   documentSummary: string;
   values: Record<string, string>;
+  synced: boolean;
+}
+
+export interface CrossCheckRow {
+  rowKey: string;
+  fileId: string;
+  fileName: string;
+  documentSummary: string;
+  extractedMatchValue: string;
+  alternativeIdentifiers: string[];
+  newHakmilikId: string;
+  evidence: string;
+  matchedSheetRowNumber: number | null; // 1-based row number in Google Sheet (data starts at 2)
+  matchedReason: string;
   synced: boolean;
 }
 

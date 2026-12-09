@@ -13,6 +13,27 @@ export class GoogleAuthExpiredError extends Error {
   }
 }
 
+export function columnLetterToIndex(letter: string): number {
+  const clean = letter.trim().toUpperCase().replace(/[^A-Z]/g, '');
+  if (!clean) return 0;
+  let result = 0;
+  for (let i = 0; i < clean.length; i++) {
+    result = result * 26 + (clean.charCodeAt(i) - 64);
+  }
+  return result - 1;
+}
+
+export function indexToColumnLetter(index: number): string {
+  let n = index + 1;
+  let letter = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    letter = String.fromCharCode(65 + rem) + letter;
+    n = Math.floor((n - 1) / 26);
+  }
+  return letter || 'A';
+}
+
 async function googleFetch(url: string, token: string, init?: RequestInit): Promise<Response> {
   const res = await fetch(url, {
     ...init,
@@ -33,15 +54,12 @@ export function extractDriveIdFromInput(input: string): string {
   const trimmed = input.trim();
   if (!trimmed) return '';
 
-  // Match folder URLs: https://drive.google.com/drive/folders/<ID> or /u/0/folders/<ID>
   const folderMatch = trimmed.match(/\/folders\/([a-zA-Z0-9_-]{8,})/);
   if (folderMatch?.[1]) return folderMatch[1];
 
-  // Match spreadsheet URLs: https://docs.google.com/spreadsheets/d/<ID>/edit
   const sheetMatch = trimmed.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]{8,})/);
   if (sheetMatch?.[1]) return sheetMatch[1];
 
-  // Match ?id=<ID>
   const queryIdMatch = trimmed.match(/[?&]id=([a-zA-Z0-9_-]{8,})/);
   if (queryIdMatch?.[1]) return queryIdMatch[1];
 
@@ -224,7 +242,7 @@ export async function readSheetValues(
   spreadsheetId: string,
   sheetTitle: string
 ): Promise<{ headers: string[]; rows: string[][] }> {
-  const safeRange = `'${sheetTitle.replace(/'/g, "''")}'!A1:ZZ500`;
+  const safeRange = `'${sheetTitle.replace(/'/g, "''")}'!A1:ZZ2500`;
   const res = await googleFetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(safeRange)}`,
     token
@@ -238,7 +256,10 @@ export async function readSheetValues(
   if (allRows.length === 0) {
     return { headers: [], rows: [] };
   }
-  const headers = allRows[0].map((cell) => String(cell ?? '').trim());
+  const maxWidth = allRows.reduce((max, r) => Math.max(max, r.length), 0);
+  const headers = Array.from({ length: maxWidth }, (_, idx) =>
+    String(allRows[0][idx] ?? '').trim()
+  );
   const rows = allRows.slice(1).map((r) => r.map((cell) => String(cell ?? '')));
   return { headers, rows };
 }
@@ -343,6 +364,43 @@ export async function appendSheetRows(
   return { updatedRows: data.updates?.updatedRows ?? rows.length };
 }
 
+export async function batchUpdateSheetCells(
+  token: string,
+  spreadsheetId: string,
+  sheetTitle: string,
+  cellUpdates: Array<{ cellA1: string; value: string }>
+): Promise<{ totalUpdatedCells: number }> {
+  const escapedTab = `'${sheetTitle.replace(/'/g, "''")}'`;
+  const dataPayload = cellUpdates.map((item) => ({
+    range: `${escapedTab}!${item.cellA1}`,
+    majorDimension: 'ROWS',
+    values: [[item.value]],
+  }));
+
+  const res = await googleFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
+    token,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        valueInputOption: 'USER_ENTERED',
+        data: dataPayload,
+      }),
+    }
+  );
+
+  if (!res.ok) {
+    const err = await res.text();
+    throw new Error(`Gagal mengemaskini sel Google Sheet (${res.status}): ${err}`);
+  }
+
+  const data = (await res.json()) as {
+    totalUpdatedCells?: number;
+  };
+  return { totalUpdatedCells: data.totalUpdatedCells ?? cellUpdates.length };
+}
+
 export async function extractPdfViaServer(
   token: string,
   params: {
@@ -364,6 +422,7 @@ export async function extractPdfViaServer(
       Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify({
+      mode: 'append',
       fileId: params.fileId,
       fileName: params.fileName,
       columns: params.columns.map((c) => ({
@@ -396,5 +455,76 @@ export async function extractPdfViaServer(
     fileName: data.fileName ?? params.fileName,
     documentSummary: data.documentSummary ?? '',
     rows: data.rows ?? [],
+  };
+}
+
+export async function extractCrossCheckViaServer(
+  token: string,
+  params: {
+    fileId: string;
+    fileName: string;
+    matchColumnLetter: string;
+    matchColumnHeader: string;
+    targetColumnLetter: string;
+    targetColumnHeader: string;
+    sampleMatchValues: string[];
+    customInstructions?: string;
+  }
+): Promise<{
+  fileId: string;
+  fileName: string;
+  documentSummary: string;
+  matches: Array<{
+    matchValue: string;
+    alternativeIdentifiers: string[];
+    newHakmilikId: string;
+    evidence: string;
+  }>;
+}> {
+  const res = await fetch('/api/extract-pdf', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      mode: 'crosscheck',
+      fileId: params.fileId,
+      fileName: params.fileName,
+      matchColumnLetter: params.matchColumnLetter,
+      matchColumnHeader: params.matchColumnHeader,
+      targetColumnLetter: params.targetColumnLetter,
+      targetColumnHeader: params.targetColumnHeader,
+      sampleMatchValues: params.sampleMatchValues,
+      customInstructions: params.customInstructions,
+    }),
+  });
+
+  if (res.status === 401) {
+    throw new GoogleAuthExpiredError();
+  }
+
+  const data = (await res.json()) as {
+    error?: string;
+    fileId?: string;
+    fileName?: string;
+    documentSummary?: string;
+    matches?: Array<{
+      matchValue: string;
+      alternativeIdentifiers: string[];
+      newHakmilikId: string;
+      evidence: string;
+    }>;
+  };
+
+  if (!res.ok) {
+    throw new Error(data.error || `Ralat semakan silang PDF (${res.status}).`);
+  }
+
+  return {
+    fileId: data.fileId ?? params.fileId,
+    fileName: data.fileName ?? params.fileName,
+    documentSummary: data.documentSummary ?? '',
+    matches: data.matches ?? [],
   };
 }
