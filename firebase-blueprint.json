@@ -1,0 +1,378 @@
+{
+  "entities": {
+    "WorkspaceConfig": {
+      "title": "WorkspaceConfig",
+      "description": "Konfigurasi ruang kerja pengguna termasuk folder Google Drive, Google Sheet sasaran, pemetaan lajur, dan tetapan auto-pantau.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID pengguna Firebase yang memiliki konfigurasi ini.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "syncMode": {
+          "type": "string",
+          "description": "Mod kemas kini Google Sheet.",
+          "enum": ["crosscheck", "append"],
+          "maxLength": 20
+        },
+        "extractionEngine": {
+          "type": "string",
+          "description": "Enjin pengekstrakan PDF.",
+          "enum": ["local", "gemini"],
+          "maxLength": 20
+        },
+        "matchColumnLetter": {
+          "type": "string",
+          "description": "Huruf lajur rujukan di Google Sheet (contoh: D).",
+          "minLength": 1,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{1,3}$"
+        },
+        "targetColumnLetter": {
+          "type": "string",
+          "description": "Huruf lajur sasaran kemas kini di Google Sheet (contoh: U).",
+          "minLength": 1,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{1,3}$"
+        },
+        "skipExistingTarget": {
+          "type": "boolean",
+          "description": "Langkau sel sasaran jika sudah berisi."
+        },
+        "autoWatchEnabled": {
+          "type": "boolean",
+          "description": "Status aktif pemantauan automatik folder Drive."
+        },
+        "autoWriteTargetEnabled": {
+          "type": "boolean",
+          "description": "Status aktif auto-tulis terus ke lajur sasaran bagi padanan unik."
+        },
+        "pollIntervalSec": {
+          "type": "number",
+          "description": "Sela masa semakan folder dalam saat (15, 30, atau 60)."
+        },
+        "folderId": {
+          "type": "string",
+          "description": "ID folder Google Drive sumber.",
+          "maxLength": 200
+        },
+        "folderName": {
+          "type": "string",
+          "description": "Nama folder Google Drive sumber.",
+          "maxLength": 300
+        },
+        "spreadsheetId": {
+          "type": "string",
+          "description": "ID Google Sheet sasaran.",
+          "maxLength": 200
+        },
+        "spreadsheetTitle": {
+          "type": "string",
+          "description": "Tajuk Google Sheet sasaran.",
+          "maxLength": 300
+        },
+        "sheetTab": {
+          "type": "string",
+          "description": "Nama tab lembaran Google Sheet.",
+          "maxLength": 200
+        },
+        "customInstructions": {
+          "type": "string",
+          "description": "Arahan tambahan pengekstrakan PDF.",
+          "maxLength": 2000
+        },
+        "columns": {
+          "type": "array",
+          "description": "Senarai definisi lajur untuk mod tambah baris baharu (maksimum 30 item)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Masa pelayan ketika dokumen dicipta."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Masa pelayan ketika dokumen dikemas kini."
+        }
+      },
+      "required": [
+        "ownerId",
+        "syncMode",
+        "extractionEngine",
+        "matchColumnLetter",
+        "targetColumnLetter",
+        "skipExistingTarget",
+        "autoWatchEnabled",
+        "autoWriteTargetEnabled",
+        "pollIntervalSec",
+        "folderId",
+        "folderName",
+        "spreadsheetId",
+        "spreadsheetTitle",
+        "sheetTab",
+        "customInstructions",
+        "columns",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ProcessedPdf": {
+      "title": "ProcessedPdf",
+      "description": "Rekod fail PDF Drive yang telah diekstrak atau dikeluarkan daripada senarai menunggu.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID pemilik rekod.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fileId": {
+          "type": "string",
+          "description": "ID fail PDF Google Drive.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Nama fail PDF.",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "folderId": {
+          "type": "string",
+          "description": "ID folder Google Drive.",
+          "maxLength": 200
+        },
+        "reason": {
+          "type": "string",
+          "description": "Sebab fail ditanda selesai.",
+          "enum": ["extracted", "removed"],
+          "maxLength": 20
+        },
+        "extractedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Cap masa ISO ketika fail diproses.",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Masa pelayan ketika rekod dicipta."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Masa pelayan ketika rekod dikemas kini."
+        }
+      },
+      "required": [
+        "ownerId",
+        "fileId",
+        "name",
+        "folderId",
+        "reason",
+        "extractedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CrossCheckRowRecord": {
+      "title": "CrossCheckRowRecord",
+      "description": "Rekod hasil semakan silang ID Hakmilik Lama kepada ID Hakmilik Baru dan padanan baris Google Sheet.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID pemilik rekod.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "rowKey": {
+          "type": "string",
+          "description": "Kunci unik baris padanan.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fileId": {
+          "type": "string",
+          "description": "ID fail PDF Google Drive.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fileName": {
+          "type": "string",
+          "description": "Nama fail PDF.",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "documentSummary": {
+          "type": "string",
+          "description": "Ringkasan dokumen PDF.",
+          "maxLength": 1000
+        },
+        "extractedMatchValue": {
+          "type": "string",
+          "description": "ID Hakmilik Lama yang diekstrak daripada PDF.",
+          "maxLength": 200
+        },
+        "alternativeIdentifiers": {
+          "type": "array",
+          "description": "Format alternatif ID Hakmilik Lama (maksimum 15 item)."
+        },
+        "newHakmilikId": {
+          "type": "string",
+          "description": "ID Hakmilik Baru yang diekstrak untuk lajur sasaran.",
+          "maxLength": 200
+        },
+        "evidence": {
+          "type": "string",
+          "description": "Petikan bukti teks daripada PDF.",
+          "maxLength": 1000
+        },
+        "extractionEngineUsed": {
+          "type": "string",
+          "description": "Enjin yang digunakan untuk mengekstrak baris ini.",
+          "enum": ["local", "gemini"],
+          "maxLength": 20
+        },
+        "matchedSheetRowNumber": {
+          "type": "number",
+          "description": "Nombor baris Google Sheet yang sepadan (atau null jika belum sepadan)."
+        },
+        "matchedReason": {
+          "type": "string",
+          "description": "Keterangan sebab padanan atau status auto-tulis.",
+          "maxLength": 500
+        },
+        "synced": {
+          "type": "boolean",
+          "description": "Sama ada nilai telah ditulis ke Google Sheet."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Masa pelayan ketika rekod dicipta."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Masa pelayan ketika rekod dikemas kini."
+        }
+      },
+      "required": [
+        "ownerId",
+        "rowKey",
+        "fileId",
+        "fileName",
+        "documentSummary",
+        "extractedMatchValue",
+        "alternativeIdentifiers",
+        "newHakmilikId",
+        "evidence",
+        "extractionEngineUsed",
+        "matchedSheetRowNumber",
+        "matchedReason",
+        "synced",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ExtractedRowRecord": {
+      "title": "ExtractedRowRecord",
+      "description": "Rekod pratonton baris baharu untuk mod Tambah Baris Baharu Google Sheet.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID pemilik rekod.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "rowKey": {
+          "type": "string",
+          "description": "Kunci unik baris pratonton.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fileId": {
+          "type": "string",
+          "description": "ID fail PDF sumber atau 'manual'.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fileName": {
+          "type": "string",
+          "description": "Nama fail PDF sumber.",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "documentSummary": {
+          "type": "string",
+          "description": "Ringkasan dokumen.",
+          "maxLength": 1000
+        },
+        "values": {
+          "type": "object",
+          "description": "Peta pasangan nama lajur dan nilai teks."
+        },
+        "synced": {
+          "type": "boolean",
+          "description": "Sama ada baris telah ditambah ke Google Sheet."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Masa pelayan ketika rekod dicipta."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Masa pelayan ketika rekod dikemas kini."
+        }
+      },
+      "required": [
+        "ownerId",
+        "rowKey",
+        "fileId",
+        "fileName",
+        "documentSummary",
+        "values",
+        "synced",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/workspaceConfig/{configId}": {
+      "schema": { "$ref": "#/entities/WorkspaceConfig" },
+      "description": "Tetapan ruang kerja peribadi pengguna."
+    },
+    "/users/{userId}/processedPdfs/{pdfId}": {
+      "schema": { "$ref": "#/entities/ProcessedPdf" },
+      "description": "Sejarah fail PDF Drive yang telah diekstrak atau dikeluarkan."
+    },
+    "/users/{userId}/crossCheckRows/{rowKey}": {
+      "schema": { "$ref": "#/entities/CrossCheckRowRecord" },
+      "description": "Rekod semakan silang dan kemas kini sel sasaran Lajur U."
+    },
+    "/users/{userId}/extractedRows/{rowKey}": {
+      "schema": { "$ref": "#/entities/ExtractedRowRecord" },
+      "description": "Rekod pratonton baris baharu untuk mod append."
+    }
+  }
+}

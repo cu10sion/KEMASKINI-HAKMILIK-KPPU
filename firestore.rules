@@ -1,0 +1,369 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    // Validation Blueprint: WorkspaceConfig
+    function isValidWorkspaceConfig(data) {
+      return data.keys().hasAll([
+        'ownerId',
+        'syncMode',
+        'extractionEngine',
+        'matchColumnLetter',
+        'targetColumnLetter',
+        'skipExistingTarget',
+        'autoWatchEnabled',
+        'autoWriteTargetEnabled',
+        'pollIntervalSec',
+        'folderId',
+        'folderName',
+        'spreadsheetId',
+        'spreadsheetTitle',
+        'sheetTab',
+        'customInstructions',
+        'columns',
+        'createdAt',
+        'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerId',
+        'syncMode',
+        'extractionEngine',
+        'matchColumnLetter',
+        'targetColumnLetter',
+        'skipExistingTarget',
+        'autoWatchEnabled',
+        'autoWriteTargetEnabled',
+        'pollIntervalSec',
+        'folderId',
+        'folderName',
+        'spreadsheetId',
+        'spreadsheetTitle',
+        'sheetTab',
+        'customInstructions',
+        'columns',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      isValidId(data.ownerId) &&
+      data.ownerId == request.auth.uid &&
+      data.syncMode is string && data.syncMode.size() <= 20 && data.syncMode in ['crosscheck', 'append'] &&
+      data.extractionEngine is string && data.extractionEngine.size() <= 20 && data.extractionEngine in ['local', 'gemini'] &&
+      data.matchColumnLetter is string && data.matchColumnLetter.size() >= 1 && data.matchColumnLetter.size() <= 3 && data.matchColumnLetter.matches('^[A-Z]{1,3}$') &&
+      data.targetColumnLetter is string && data.targetColumnLetter.size() >= 1 && data.targetColumnLetter.size() <= 3 && data.targetColumnLetter.matches('^[A-Z]{1,3}$') &&
+      data.skipExistingTarget is bool &&
+      data.autoWatchEnabled is bool &&
+      data.autoWriteTargetEnabled is bool &&
+      data.pollIntervalSec is int && data.pollIntervalSec in [15, 30, 60] &&
+      data.folderId is string && data.folderId.size() <= 200 &&
+      data.folderName is string && data.folderName.size() <= 300 &&
+      data.spreadsheetId is string && data.spreadsheetId.size() <= 200 &&
+      data.spreadsheetTitle is string && data.spreadsheetTitle.size() <= 300 &&
+      data.sheetTab is string && data.sheetTab.size() <= 200 &&
+      data.customInstructions is string && data.customInstructions.size() <= 2000 &&
+      data.columns is list && data.columns.size() <= 30 &&
+      (data.columns.size() == 0 || (
+        data.columns[0] is map &&
+        data.columns[0].keys().hasOnly(['id', 'name', 'description', 'systemKey'])
+      )) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: ProcessedPdf
+    function isValidProcessedPdf(data) {
+      return data.keys().hasAll([
+        'ownerId',
+        'fileId',
+        'name',
+        'folderId',
+        'reason',
+        'extractedAt',
+        'createdAt',
+        'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerId',
+        'fileId',
+        'name',
+        'folderId',
+        'reason',
+        'extractedAt',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      isValidId(data.ownerId) &&
+      data.ownerId == request.auth.uid &&
+      isValidId(data.fileId) &&
+      data.name is string && data.name.size() >= 1 && data.name.size() <= 300 &&
+      data.folderId is string && data.folderId.size() <= 200 &&
+      data.reason is string && data.reason.size() <= 20 && data.reason in ['extracted', 'removed'] &&
+      data.extractedAt is string && data.extractedAt.size() >= 1 && data.extractedAt.size() <= 64 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: CrossCheckRowRecord
+    function isValidCrossCheckRow(data) {
+      return data.keys().hasAll([
+        'ownerId',
+        'rowKey',
+        'fileId',
+        'fileName',
+        'documentSummary',
+        'extractedMatchValue',
+        'alternativeIdentifiers',
+        'newHakmilikId',
+        'evidence',
+        'extractionEngineUsed',
+        'matchedSheetRowNumber',
+        'matchedReason',
+        'synced',
+        'createdAt',
+        'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerId',
+        'rowKey',
+        'fileId',
+        'fileName',
+        'documentSummary',
+        'extractedMatchValue',
+        'alternativeIdentifiers',
+        'newHakmilikId',
+        'evidence',
+        'extractionEngineUsed',
+        'matchedSheetRowNumber',
+        'matchedReason',
+        'synced',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      isValidId(data.ownerId) &&
+      data.ownerId == request.auth.uid &&
+      isValidId(data.rowKey) &&
+      isValidId(data.fileId) &&
+      data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 300 &&
+      data.documentSummary is string && data.documentSummary.size() <= 1000 &&
+      data.extractedMatchValue is string && data.extractedMatchValue.size() <= 200 &&
+      data.alternativeIdentifiers is list && data.alternativeIdentifiers.size() <= 15 &&
+      (data.alternativeIdentifiers.size() == 0 || (
+        data.alternativeIdentifiers[0] is string && data.alternativeIdentifiers[0].size() <= 200
+      )) &&
+      data.newHakmilikId is string && data.newHakmilikId.size() <= 200 &&
+      data.evidence is string && data.evidence.size() <= 1000 &&
+      data.extractionEngineUsed is string && data.extractionEngineUsed.size() <= 20 && data.extractionEngineUsed in ['local', 'gemini'] &&
+      (data.matchedSheetRowNumber == null || (data.matchedSheetRowNumber is int && data.matchedSheetRowNumber >= 2 && data.matchedSheetRowNumber <= 1000000)) &&
+      data.matchedReason is string && data.matchedReason.size() <= 500 &&
+      data.synced is bool &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: ExtractedRowRecord
+    function isValidExtractedRow(data) {
+      return data.keys().hasAll([
+        'ownerId',
+        'rowKey',
+        'fileId',
+        'fileName',
+        'documentSummary',
+        'values',
+        'synced',
+        'createdAt',
+        'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerId',
+        'rowKey',
+        'fileId',
+        'fileName',
+        'documentSummary',
+        'values',
+        'synced',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      isValidId(data.ownerId) &&
+      data.ownerId == request.auth.uid &&
+      isValidId(data.rowKey) &&
+      isValidId(data.fileId) &&
+      data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 300 &&
+      data.documentSummary is string && data.documentSummary.size() <= 1000 &&
+      data.values is map && data.values.size() <= 30 &&
+      data.synced is bool &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    match /users/{userId}/workspaceConfig/{configId} {
+      allow get: if isOwner(userId) && isValidId(configId) && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isOwner(userId) &&
+        isValidId(configId) &&
+        configId == 'default' &&
+        isValidWorkspaceConfig(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) &&
+        isValidId(configId) &&
+        configId == 'default' &&
+        isValidWorkspaceConfig(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'syncMode',
+          'extractionEngine',
+          'matchColumnLetter',
+          'targetColumnLetter',
+          'skipExistingTarget',
+          'autoWatchEnabled',
+          'autoWriteTargetEnabled',
+          'pollIntervalSec',
+          'folderId',
+          'folderName',
+          'spreadsheetId',
+          'spreadsheetTitle',
+          'sheetTab',
+          'customInstructions',
+          'columns',
+          'updatedAt'
+        ]);
+      allow delete: if isOwner(userId) && isValidId(configId) && resource != null && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/processedPdfs/{pdfId} {
+      allow get: if isOwner(userId) && isValidId(pdfId) && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isOwner(userId) &&
+        isValidId(pdfId) &&
+        isValidProcessedPdf(incoming()) &&
+        incoming().fileId == pdfId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) &&
+        isValidId(pdfId) &&
+        isValidProcessedPdf(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().fileId == existing().fileId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name',
+          'folderId',
+          'reason',
+          'extractedAt',
+          'updatedAt'
+        ]);
+      allow delete: if isOwner(userId) && isValidId(pdfId) && resource != null && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/crossCheckRows/{rowKey} {
+      allow get: if isOwner(userId) && isValidId(rowKey) && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isOwner(userId) &&
+        isValidId(rowKey) &&
+        isValidCrossCheckRow(incoming()) &&
+        incoming().rowKey == rowKey &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) &&
+        isValidId(rowKey) &&
+        isValidCrossCheckRow(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().rowKey == existing().rowKey &&
+        incoming().fileId == existing().fileId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        existing().synced == false && (
+          // Action: editMatch (manual edit / rematch / swap before sync)
+          (
+            incoming().synced == false &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'extractedMatchValue',
+              'alternativeIdentifiers',
+              'newHakmilikId',
+              'matchedSheetRowNumber',
+              'matchedReason',
+              'updatedAt'
+            ])
+          ) ||
+          // Action: markSynced (writing to Google Sheet locks terminal synced state)
+          (
+            incoming().synced == true &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'synced',
+              'matchedSheetRowNumber',
+              'matchedReason',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isOwner(userId) && isValidId(rowKey) && resource != null && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/extractedRows/{rowKey} {
+      allow get: if isOwner(userId) && isValidId(rowKey) && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isOwner(userId) &&
+        isValidId(rowKey) &&
+        isValidExtractedRow(incoming()) &&
+        incoming().rowKey == rowKey &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) &&
+        isValidId(rowKey) &&
+        isValidExtractedRow(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().rowKey == existing().rowKey &&
+        incoming().fileId == existing().fileId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        existing().synced == false && (
+          // Action: editValues
+          (
+            incoming().synced == false &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'values',
+              'updatedAt'
+            ])
+          ) ||
+          // Action: markSynced
+          (
+            incoming().synced == true &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'synced',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isOwner(userId) && isValidId(rowKey) && resource != null && existing().ownerId == request.auth.uid;
+    }
+  }
+}

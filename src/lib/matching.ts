@@ -50,6 +50,7 @@ export function canonicalizeHakmilikId(val: string): string {
 export interface SheetRowMatchResult {
   rowNumber: number | null;
   reason: string;
+  isUnique: boolean;
 }
 
 export function findBestSheetRowMatch(
@@ -80,6 +81,7 @@ export function findBestSheetRowMatch(
     return {
       rowNumber: null,
       reason: `Tiada data ID Hakmilik dalam Lajur ${matchColumnLetter} Google Sheet.`,
+      isUnique: false,
     };
   }
 
@@ -91,12 +93,14 @@ export function findBestSheetRowMatch(
       return {
         rowNumber: exactHits[0].rowNumber,
         reason: `ID Hakmilik Lama sepadan dengan Lajur ${matchColumnLetter} (Baris ${exactHits[0].rowNumber})`,
+        isUnique: true,
       };
     }
     if (exactHits.length > 1) {
       return {
         rowNumber: exactHits[0].rowNumber,
         reason: `Padanan berganda ditemui (dipilih Baris ${exactHits[0].rowNumber}; sila semak)`,
+        isUnique: false,
       };
     }
 
@@ -111,6 +115,7 @@ export function findBestSheetRowMatch(
             compactHits.length === 1
               ? `ID Hakmilik Lama sepadan dengan Lajur ${matchColumnLetter} (Baris ${compactHits[0].rowNumber})`
               : `Padanan berganda ditemui (dipilih Baris ${compactHits[0].rowNumber}; sila semak)`,
+          isUnique: compactHits.length === 1,
         };
       }
     }
@@ -123,12 +128,14 @@ export function findBestSheetRowMatch(
         return {
           rowNumber: canonicalHits[0].rowNumber,
           reason: `ID Hakmilik Lama sepadan (kanonik) di Lajur ${matchColumnLetter} (Baris ${canonicalHits[0].rowNumber})`,
+          isUnique: true,
         };
       }
       if (canonicalHits.length > 1) {
         return {
           rowNumber: canonicalHits[0].rowNumber,
           reason: `Padanan kanonik berganda ditemui (dipilih Baris ${canonicalHits[0].rowNumber}; sila semak)`,
+          isUnique: false,
         };
       }
     }
@@ -142,6 +149,7 @@ export function findBestSheetRowMatch(
       return {
         rowNumber: wsHits[0].rowNumber,
         reason: `Padanan format alternatif Lajur ${matchColumnLetter} (Baris ${wsHits[0].rowNumber})`,
+        isUnique: true,
       };
     }
 
@@ -152,6 +160,7 @@ export function findBestSheetRowMatch(
         return {
           rowNumber: compactHits[0].rowNumber,
           reason: `Padanan format alternatif Lajur ${matchColumnLetter} (Baris ${compactHits[0].rowNumber})`,
+          isUnique: true,
         };
       }
     }
@@ -163,6 +172,7 @@ export function findBestSheetRowMatch(
         return {
           rowNumber: canonicalHits[0].rowNumber,
           reason: `Padanan format alternatif Lajur ${matchColumnLetter} (Baris ${canonicalHits[0].rowNumber})`,
+          isUnique: true,
         };
       }
     }
@@ -180,6 +190,7 @@ export function findBestSheetRowMatch(
       return {
         rowNumber: fileHits[0].rowNumber,
         reason: `Nama fail PDF sepadan dengan Lajur ${matchColumnLetter} (Baris ${fileHits[0].rowNumber})`,
+        isUnique: true,
       };
     }
   }
@@ -187,5 +198,6 @@ export function findBestSheetRowMatch(
   return {
     rowNumber: null,
     reason: `ID Hakmilik Lama tidak ditemui di Lajur ${matchColumnLetter} — pilih baris secara manual jika perlu`,
+    isUnique: false,
   };
 }

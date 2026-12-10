@@ -48,6 +48,16 @@ import {
 } from './lib/googleApi';
 import { findBestSheetRowMatch } from './lib/matching';
 import {
+  buildWorkspaceConfigSignature,
+  deleteProcessedPdfsFromFirestore,
+  loadUserWorkspaceFromFirestore,
+  saveWorkspaceConfigToFirestore,
+  syncCrossCheckRowsToFirestore,
+  syncExtractedRowsToFirestore,
+  upsertProcessedPdfsToFirestore,
+  type WorkspaceConfigData,
+} from './lib/firestoreWorkspace';
+import {
   COLUMN_PRESETS,
   createColumnsFromHeaders,
   createColumnsFromPreset,
@@ -100,6 +110,7 @@ interface SavedPrefs {
   columns?: ColumnDefinition[];
   customInstructions?: string;
   autoWatchEnabled?: boolean;
+  autoWriteTargetEnabled?: boolean;
   pollIntervalSec?: number;
 }
 
@@ -228,6 +239,9 @@ export default function App() {
   const [autoWatchEnabled, setAutoWatchEnabled] = useState<boolean>(
     initialPrefs.autoWatchEnabled ?? false
   );
+  const [autoWriteTargetEnabled, setAutoWriteTargetEnabled] = useState<boolean>(
+    initialPrefs.autoWriteTargetEnabled ?? false
+  );
   const [pollIntervalSec, setPollIntervalSec] = useState<number>(() => {
     const saved = initialPrefs.pollIntervalSec;
     return saved === 15 || saved === 30 || saved === 60 ? saved : 30;
@@ -238,6 +252,12 @@ export default function App() {
 
   // Sheet target state
   const [spreadsheet, setSpreadsheet] = useState<SpreadsheetMetadata | null>(null);
+  const [savedSpreadsheetId, setSavedSpreadsheetId] = useState<string | null>(
+    initialPrefs.spreadsheetId ?? null
+  );
+  const [savedSheetTab, setSavedSheetTab] = useState<string | null>(
+    initialPrefs.sheetTab ?? null
+  );
   const [selectedTab, setSelectedTab] = useState<string>(initialPrefs.sheetTab ?? '');
   const [sheetUrlInput, setSheetUrlInput] = useState('');
   const [sheetHeaders, setSheetHeaders] = useState<string[]>([]);
@@ -288,13 +308,38 @@ export default function App() {
     text: string;
   } | null>(null);
 
-  // Concurrency & latest-state refs for background polling
+  // Cloud Firestore sync & error propagation state
+  const [cloudHydrated, setCloudHydrated] = useState(false);
+  const [fatalFirestoreError, setFatalFirestoreError] = useState<Error | null>(null);
+
+  // Concurrency & latest-state refs for background polling & cloud sync
   const isExtractingRef = useRef(false);
   const cancelBatchRef = useRef(false);
   const isPollingRef = useRef(false);
   const processedPdfMapRef = useRef(processedPdfMap);
   const extractionStatusMapRef = useRef(extractionStatusMap);
   const sheetRowsRef = useRef(sheetRows);
+  const autoWriteTargetEnabledRef = useRef(autoWriteTargetEnabled);
+  const spreadsheetRef = useRef(spreadsheet);
+  const selectedTabRef = useRef(selectedTab);
+  const loadedFolderIdRef = useRef<string | null>(null);
+  const loadingSpreadsheetIdRef = useRef<string | null>(null);
+
+  const hydratedUidRef = useRef<string | null>(null);
+  const cloudConfigExistsRef = useRef(false);
+  const lastSavedConfigSigRef = useRef<string | null>(null);
+  const cloudProcessedIdsRef = useRef<Set<string>>(new Set());
+  const lastProcessedSigsRef = useRef<Map<string, string>>(new Map());
+  const cloudCrossCheckKeysRef = useRef<Set<string>>(new Set());
+  const cloudSyncedCrossCheckKeysRef = useRef<Set<string>>(new Set());
+  const lastCrossCheckSigsRef = useRef<Map<string, string>>(new Map());
+  const cloudExtractedKeysRef = useRef<Set<string>>(new Set());
+  const cloudSyncedExtractedKeysRef = useRef<Set<string>>(new Set());
+  const lastExtractedSigsRef = useRef<Map<string, string>>(new Map());
+
+  if (fatalFirestoreError) {
+    throw fatalFirestoreError;
+  }
 
   useEffect(() => {
     processedPdfMapRef.current = processedPdfMap;
@@ -307,6 +352,18 @@ export default function App() {
   useEffect(() => {
     sheetRowsRef.current = sheetRows;
   }, [sheetRows]);
+
+  useEffect(() => {
+    autoWriteTargetEnabledRef.current = autoWriteTargetEnabled;
+  }, [autoWriteTargetEnabled]);
+
+  useEffect(() => {
+    spreadsheetRef.current = spreadsheet;
+  }, [spreadsheet]);
+
+  useEffect(() => {
+    selectedTabRef.current = selectedTab;
+  }, [selectedTab]);
 
   const matchColIndex = useMemo(
     () => columnLetterToIndex(matchColumnLetter),
@@ -327,7 +384,7 @@ export default function App() {
     [sheetHeaders, targetColIndex]
   );
 
-  // Persist non-sensitive workspace preferences
+  // Persist non-sensitive workspace preferences locally as instant fallback cache
   useEffect(() => {
     try {
       const prefs: SavedPrefs = {
@@ -337,11 +394,12 @@ export default function App() {
         targetColumnLetter,
         skipExistingTarget,
         folder: selectedFolder,
-        spreadsheetId: spreadsheet?.spreadsheetId ?? initialPrefs.spreadsheetId ?? null,
-        sheetTab: selectedTab || null,
+        spreadsheetId: spreadsheet?.spreadsheetId ?? savedSpreadsheetId ?? null,
+        sheetTab: selectedTab || savedSheetTab || null,
         columns,
         customInstructions,
         autoWatchEnabled,
+        autoWriteTargetEnabled,
         pollIntervalSec,
       };
       localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
@@ -356,12 +414,14 @@ export default function App() {
     skipExistingTarget,
     selectedFolder,
     spreadsheet,
+    savedSpreadsheetId,
+    savedSheetTab,
     selectedTab,
     columns,
     customInstructions,
     autoWatchEnabled,
+    autoWriteTargetEnabled,
     pollIntervalSec,
-    initialPrefs.spreadsheetId,
   ]);
 
   // Persist extracted PDF IDs so they remain hidden from active list after page reload
@@ -413,6 +473,7 @@ export default function App() {
 
   const refreshPdfs = useCallback(
     async (folderId: string, activeToken: string) => {
+      loadedFolderIdRef.current = folderId;
       setLoadingPdfs(true);
       try {
         const files = await listFolderPdfs(activeToken, folderId);
@@ -466,20 +527,407 @@ export default function App() {
     [handleAuthExpired]
   );
 
-  // Restore saved folder and spreadsheet metadata after login
+  // Hydrate workspace config, processed PDFs, and preview rows from Firebase Firestore once per authenticated user
+  useEffect(() => {
+    const uid = user?.uid;
+    if (!uid || !user?.emailVerified) return;
+    if (hydratedUidRef.current === uid) return;
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const cloud = await loadUserWorkspaceFromFirestore(uid);
+        if (cancelled) return;
+
+        cloudConfigExistsRef.current = cloud.hasConfigDoc;
+        cloudProcessedIdsRef.current = cloud.processedPdfIds;
+        cloudCrossCheckKeysRef.current = cloud.existingCrossCheckKeys;
+        cloudSyncedCrossCheckKeysRef.current = cloud.syncedCrossCheckKeys;
+        cloudExtractedKeysRef.current = cloud.existingExtractedKeys;
+        cloudSyncedExtractedKeysRef.current = cloud.syncedExtractedKeys;
+
+        const buildProcessedSig = (r: ProcessedPdfRecord) =>
+          JSON.stringify([r.name, r.folderId, r.reason ?? 'extracted', r.extractedAt]);
+        const buildCrossCheckSig = (r: CrossCheckRow) =>
+          JSON.stringify([
+            r.fileId,
+            r.fileName,
+            r.documentSummary,
+            r.extractedMatchValue,
+            r.alternativeIdentifiers,
+            r.newHakmilikId,
+            r.evidence,
+            r.extractionEngineUsed ?? 'local',
+            r.matchedSheetRowNumber,
+            r.matchedReason,
+            r.synced,
+          ]);
+        const buildExtractedSig = (r: ExtractedRow) =>
+          JSON.stringify([r.fileId, r.fileName, r.documentSummary, r.values, r.synced]);
+
+        if (cloud.hasConfigDoc && cloud.config) {
+          const cfg = cloud.config;
+          lastSavedConfigSigRef.current = buildWorkspaceConfigSignature(cfg);
+
+          setSyncMode(cfg.syncMode);
+          setExtractionEngine(cfg.extractionEngine);
+          setMatchColumnLetter(cfg.matchColumnLetter);
+          setTargetColumnLetter(cfg.targetColumnLetter);
+          setSkipExistingTarget(cfg.skipExistingTarget);
+          setAutoWatchEnabled(cfg.autoWatchEnabled);
+          setAutoWriteTargetEnabled(cfg.autoWriteTargetEnabled);
+          setPollIntervalSec(cfg.pollIntervalSec);
+          setSelectedFolder(cfg.folder);
+          setSavedSpreadsheetId(cfg.spreadsheetId);
+          setSavedSheetTab(cfg.sheetTab);
+          if (cfg.sheetTab) setSelectedTab(cfg.sheetTab);
+          if (cfg.columns.length > 0) setColumns(cfg.columns);
+          setCustomInstructions(cfg.customInstructions);
+
+          const pSigs = new Map<string, string>();
+          for (const [k, v] of Object.entries(cloud.processedPdfMap)) {
+            pSigs.set(k, buildProcessedSig(v));
+          }
+          lastProcessedSigsRef.current = pSigs;
+          setProcessedPdfMap(cloud.processedPdfMap);
+
+          const ccSigs = new Map<string, string>();
+          for (const r of cloud.crossCheckRows) {
+            ccSigs.set(r.rowKey, buildCrossCheckSig(r));
+          }
+          lastCrossCheckSigsRef.current = ccSigs;
+          setCrossCheckRows((prev) => {
+            const localMetaByKey = new Map(
+              prev.map((r) => [
+                r.rowKey,
+                { rawTextPreview: r.rawTextPreview, candidateTokens: r.candidateTokens },
+              ])
+            );
+            return cloud.crossCheckRows.map((r) => {
+              const meta = localMetaByKey.get(r.rowKey);
+              return meta ? { ...r, ...meta } : r;
+            });
+          });
+
+          const exSigs = new Map<string, string>();
+          for (const r of cloud.extractedRows) {
+            exSigs.set(r.rowKey, buildExtractedSig(r));
+          }
+          lastExtractedSigsRef.current = exSigs;
+          setExtractedRows(cloud.extractedRows);
+        } else {
+          // First-time cloud setup for this user: seed Firestore once with current local preferences & rows
+          const initialConfig: WorkspaceConfigData = {
+            syncMode,
+            extractionEngine,
+            matchColumnLetter,
+            targetColumnLetter,
+            skipExistingTarget,
+            autoWatchEnabled,
+            autoWriteTargetEnabled,
+            pollIntervalSec,
+            folder: selectedFolder,
+            spreadsheetId: spreadsheet?.spreadsheetId ?? savedSpreadsheetId ?? null,
+            spreadsheetTitle: spreadsheet?.title ?? null,
+            sheetTab: selectedTab || savedSheetTab || null,
+            columns,
+            customInstructions,
+          };
+          await saveWorkspaceConfigToFirestore(uid, initialConfig, false);
+          if (cancelled) return;
+          cloudConfigExistsRef.current = true;
+          lastSavedConfigSigRef.current = buildWorkspaceConfigSignature(initialConfig);
+
+          const localProcessedList = Object.values(processedPdfMapRef.current).slice(0, 500);
+          if (localProcessedList.length > 0) {
+            await upsertProcessedPdfsToFirestore(uid, localProcessedList, cloudProcessedIdsRef.current);
+            if (cancelled) return;
+            const pSigs = new Map<string, string>();
+            for (const r of localProcessedList) pSigs.set(r.id, buildProcessedSig(r));
+            lastProcessedSigsRef.current = pSigs;
+          }
+
+          if (crossCheckRows.length > 0) {
+            const initialCc = crossCheckRows.slice(0, 500);
+            await syncCrossCheckRowsToFirestore(
+              uid,
+              initialCc,
+              [],
+              cloudCrossCheckKeysRef.current,
+              cloudSyncedCrossCheckKeysRef.current
+            );
+            if (cancelled) return;
+            const ccSigs = new Map<string, string>();
+            for (const r of initialCc) ccSigs.set(r.rowKey, buildCrossCheckSig(r));
+            lastCrossCheckSigsRef.current = ccSigs;
+          }
+
+          if (extractedRows.length > 0) {
+            const initialEx = extractedRows.slice(0, 300);
+            await syncExtractedRowsToFirestore(
+              uid,
+              initialEx,
+              [],
+              cloudExtractedKeysRef.current,
+              cloudSyncedExtractedKeysRef.current
+            );
+            if (cancelled) return;
+            const exSigs = new Map<string, string>();
+            for (const r of initialEx) exSigs.set(r.rowKey, buildExtractedSig(r));
+            lastExtractedSigsRef.current = exSigs;
+          }
+        }
+
+        hydratedUidRef.current = uid;
+        setCloudHydrated(true);
+      } catch (err: unknown) {
+        if (!cancelled) {
+          setFatalFirestoreError(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid, user?.emailVerified]);
+
+  // Debounced WorkspaceConfig sync to Firestore (>= 1.2s, skips no-op writes)
+  useEffect(() => {
+    const uid = user?.uid;
+    if (!uid || !user?.emailVerified || !cloudHydrated || hydratedUidRef.current !== uid) return;
+
+    const currentConfig: WorkspaceConfigData = {
+      syncMode,
+      extractionEngine,
+      matchColumnLetter,
+      targetColumnLetter,
+      skipExistingTarget,
+      autoWatchEnabled,
+      autoWriteTargetEnabled,
+      pollIntervalSec,
+      folder: selectedFolder,
+      spreadsheetId: spreadsheet?.spreadsheetId ?? savedSpreadsheetId ?? null,
+      spreadsheetTitle: spreadsheet?.title ?? null,
+      sheetTab: selectedTab || savedSheetTab || null,
+      columns,
+      customInstructions,
+    };
+
+    const sig = buildWorkspaceConfigSignature(currentConfig);
+    if (sig === lastSavedConfigSigRef.current) return;
+
+    const timerId = window.setTimeout(() => {
+      void (async () => {
+        try {
+          await saveWorkspaceConfigToFirestore(uid, currentConfig, cloudConfigExistsRef.current);
+          cloudConfigExistsRef.current = true;
+          lastSavedConfigSigRef.current = sig;
+        } catch (err: unknown) {
+          setFatalFirestoreError(err instanceof Error ? err : new Error(String(err)));
+        }
+      })();
+    }, 1200);
+
+    return () => window.clearTimeout(timerId);
+  }, [
+    user?.uid,
+    user?.emailVerified,
+    cloudHydrated,
+    syncMode,
+    extractionEngine,
+    matchColumnLetter,
+    targetColumnLetter,
+    skipExistingTarget,
+    autoWatchEnabled,
+    autoWriteTargetEnabled,
+    pollIntervalSec,
+    selectedFolder,
+    spreadsheet?.spreadsheetId,
+    spreadsheet?.title,
+    savedSpreadsheetId,
+    savedSheetTab,
+    selectedTab,
+    columns,
+    customInstructions,
+  ]);
+
+  // Debounced Processed PDFs sync to Firestore
+  useEffect(() => {
+    const uid = user?.uid;
+    if (!uid || !user?.emailVerified || !cloudHydrated || hydratedUidRef.current !== uid) return;
+
+    const buildSig = (r: ProcessedPdfRecord) =>
+      JSON.stringify([r.name, r.folderId, r.reason ?? 'extracted', r.extractedAt]);
+
+    const toUpsert: ProcessedPdfRecord[] = [];
+    const nextSigs = new Map<string, string>();
+    for (const [id, rec] of Object.entries(processedPdfMap)) {
+      const sig = buildSig(rec);
+      nextSigs.set(id, sig);
+      if (lastProcessedSigsRef.current.get(id) !== sig) {
+        toUpsert.push(rec);
+      }
+    }
+
+    const toDelete: string[] = [];
+    for (const prevId of lastProcessedSigsRef.current.keys()) {
+      if (!processedPdfMap[prevId]) {
+        toDelete.push(prevId);
+      }
+    }
+
+    if (toUpsert.length === 0 && toDelete.length === 0) return;
+
+    const timerId = window.setTimeout(() => {
+      void (async () => {
+        try {
+          if (toUpsert.length > 0) {
+            await upsertProcessedPdfsToFirestore(uid, toUpsert, cloudProcessedIdsRef.current);
+          }
+          if (toDelete.length > 0) {
+            await deleteProcessedPdfsFromFirestore(uid, toDelete, cloudProcessedIdsRef.current);
+          }
+          lastProcessedSigsRef.current = nextSigs;
+        } catch (err: unknown) {
+          setFatalFirestoreError(err instanceof Error ? err : new Error(String(err)));
+        }
+      })();
+    }, 600);
+
+    return () => window.clearTimeout(timerId);
+  }, [user?.uid, user?.emailVerified, cloudHydrated, processedPdfMap]);
+
+  // Debounced Cross-Check Rows sync to Firestore (>= 1s to avoid writes on keystrokes)
+  useEffect(() => {
+    const uid = user?.uid;
+    if (!uid || !user?.emailVerified || !cloudHydrated || hydratedUidRef.current !== uid) return;
+
+    const buildSig = (r: CrossCheckRow) =>
+      JSON.stringify([
+        r.fileId,
+        r.fileName,
+        r.documentSummary,
+        r.extractedMatchValue,
+        r.alternativeIdentifiers,
+        r.newHakmilikId,
+        r.evidence,
+        r.extractionEngineUsed ?? 'local',
+        r.matchedSheetRowNumber,
+        r.matchedReason,
+        r.synced,
+      ]);
+
+    const toUpsert: CrossCheckRow[] = [];
+    const nextSigs = new Map<string, string>();
+    const activeKeys = new Set<string>();
+    for (const row of crossCheckRows.slice(0, 500)) {
+      activeKeys.add(row.rowKey);
+      const sig = buildSig(row);
+      nextSigs.set(row.rowKey, sig);
+      if (lastCrossCheckSigsRef.current.get(row.rowKey) !== sig) {
+        toUpsert.push(row);
+      }
+    }
+
+    const toDelete: string[] = [];
+    for (const prevKey of lastCrossCheckSigsRef.current.keys()) {
+      if (!activeKeys.has(prevKey)) {
+        toDelete.push(prevKey);
+      }
+    }
+
+    if (toUpsert.length === 0 && toDelete.length === 0) return;
+
+    const timerId = window.setTimeout(() => {
+      void (async () => {
+        try {
+          await syncCrossCheckRowsToFirestore(
+            uid,
+            toUpsert,
+            toDelete,
+            cloudCrossCheckKeysRef.current,
+            cloudSyncedCrossCheckKeysRef.current
+          );
+          lastCrossCheckSigsRef.current = nextSigs;
+        } catch (err: unknown) {
+          setFatalFirestoreError(err instanceof Error ? err : new Error(String(err)));
+        }
+      })();
+    }, 1000);
+
+    return () => window.clearTimeout(timerId);
+  }, [user?.uid, user?.emailVerified, cloudHydrated, crossCheckRows]);
+
+  // Debounced Extracted Rows (Append mode) sync to Firestore
+  useEffect(() => {
+    const uid = user?.uid;
+    if (!uid || !user?.emailVerified || !cloudHydrated || hydratedUidRef.current !== uid) return;
+
+    const buildSig = (r: ExtractedRow) =>
+      JSON.stringify([r.fileId, r.fileName, r.documentSummary, r.values, r.synced]);
+
+    const toUpsert: ExtractedRow[] = [];
+    const nextSigs = new Map<string, string>();
+    const activeKeys = new Set<string>();
+    for (const row of extractedRows.slice(0, 300)) {
+      activeKeys.add(row.rowKey);
+      const sig = buildSig(row);
+      nextSigs.set(row.rowKey, sig);
+      if (lastExtractedSigsRef.current.get(row.rowKey) !== sig) {
+        toUpsert.push(row);
+      }
+    }
+
+    const toDelete: string[] = [];
+    for (const prevKey of lastExtractedSigsRef.current.keys()) {
+      if (!activeKeys.has(prevKey)) {
+        toDelete.push(prevKey);
+      }
+    }
+
+    if (toUpsert.length === 0 && toDelete.length === 0) return;
+
+    const timerId = window.setTimeout(() => {
+      void (async () => {
+        try {
+          await syncExtractedRowsToFirestore(
+            uid,
+            toUpsert,
+            toDelete,
+            cloudExtractedKeysRef.current,
+            cloudSyncedExtractedKeysRef.current
+          );
+          lastExtractedSigsRef.current = nextSigs;
+        } catch (err: unknown) {
+          setFatalFirestoreError(err instanceof Error ? err : new Error(String(err)));
+        }
+      })();
+    }, 1000);
+
+    return () => window.clearTimeout(timerId);
+  }, [user?.uid, user?.emailVerified, cloudHydrated, extractedRows]);
+
+  // Restore saved folder and spreadsheet metadata after login or cloud hydration
   useEffect(() => {
     if (!token) return;
-    if (selectedFolder?.id) {
+    if (selectedFolder?.id && loadedFolderIdRef.current !== selectedFolder.id) {
       void refreshPdfs(selectedFolder.id, token);
     }
-    const targetSpreadsheetId = spreadsheet?.spreadsheetId ?? initialPrefs.spreadsheetId;
-    if (targetSpreadsheetId && !spreadsheet) {
+    const targetSpreadsheetId = spreadsheet?.spreadsheetId ?? savedSpreadsheetId;
+    if (
+      targetSpreadsheetId &&
+      spreadsheet?.spreadsheetId !== targetSpreadsheetId &&
+      loadingSpreadsheetIdRef.current !== targetSpreadsheetId
+    ) {
+      loadingSpreadsheetIdRef.current = targetSpreadsheetId;
       void (async () => {
         try {
           const meta = await getSpreadsheetMetadata(token, targetSpreadsheetId);
           setSpreadsheet(meta);
+          const preferredTab = savedSheetTab || selectedTab;
           const tab =
-            meta.sheets.find((s) => s.title === initialPrefs.sheetTab)?.title ??
+            meta.sheets.find((s) => s.title === preferredTab)?.title ??
             meta.sheets[0]?.title ??
             '';
           setSelectedTab(tab);
@@ -488,10 +936,23 @@ export default function App() {
           }
         } catch {
           // Saved spreadsheet might no longer be accessible
+        } finally {
+          if (loadingSpreadsheetIdRef.current === targetSpreadsheetId) {
+            loadingSpreadsheetIdRef.current = null;
+          }
         }
       })();
     }
-  }, [token]);
+  }, [
+    token,
+    selectedFolder?.id,
+    savedSpreadsheetId,
+    savedSheetTab,
+    spreadsheet?.spreadsheetId,
+    selectedTab,
+    refreshPdfs,
+    refreshSheetTabData,
+  ]);
 
   // Re-run matching automatically if sheetRows or matchColIndex updates on unsynced cross-check rows
   useEffect(() => {
@@ -538,6 +999,20 @@ export default function App() {
 
   const handleLogout = async () => {
     await logout();
+    hydratedUidRef.current = null;
+    cloudConfigExistsRef.current = false;
+    lastSavedConfigSigRef.current = null;
+    cloudProcessedIdsRef.current = new Set();
+    lastProcessedSigsRef.current = new Map();
+    cloudCrossCheckKeysRef.current = new Set();
+    cloudSyncedCrossCheckKeysRef.current = new Set();
+    lastCrossCheckSigsRef.current = new Map();
+    cloudExtractedKeysRef.current = new Set();
+    cloudSyncedExtractedKeysRef.current = new Set();
+    lastExtractedSigsRef.current = new Map();
+    loadedFolderIdRef.current = null;
+    loadingSpreadsheetIdRef.current = null;
+    setCloudHydrated(false);
     setToken(null);
     setUser(null);
     setNeedsAuth(true);
@@ -580,8 +1055,10 @@ export default function App() {
 
   const handleSelectSpreadsheet = async (meta: SpreadsheetMetadata) => {
     setSpreadsheet(meta);
+    setSavedSpreadsheetId(meta.spreadsheetId);
     const defaultTab = meta.sheets[0]?.title ?? '';
     setSelectedTab(defaultTab);
+    setSavedSheetTab(defaultTab || null);
     setBanner(null);
     if (token && defaultTab) {
       await refreshSheetTabData(meta.spreadsheetId, defaultTab, token, true);
@@ -616,6 +1093,7 @@ export default function App() {
 
   const handleChangeTab = async (newTab: string) => {
     setSelectedTab(newTab);
+    setSavedSheetTab(newTab || null);
     if (token && spreadsheet) {
       await refreshSheetTabData(spreadsheet.spreadsheetId, newTab, token, true);
     }
@@ -985,6 +1463,9 @@ export default function App() {
 
       let successCount = 0;
       let errorCount = 0;
+      let autoWrittenCount = 0;
+      let heldForReviewCount = 0;
+      let lastAutoWriteError = '';
       let quotaHit = false;
       let hardDailyQuotaHit = false;
       let lastQuotaMessage = '';
@@ -1044,15 +1525,19 @@ export default function App() {
                 });
 
                 const latestSheetRows = sheetRowsRef.current;
-                const newMatches: CrossCheckRow[] = result.matches.map((m, idx) => {
-                  const matched = findBestSheetRowMatch(
+                const matchResults = result.matches.map((m) =>
+                  findBestSheetRowMatch(
                     m.matchValue,
                     m.alternativeIdentifiers,
                     file.name,
                     latestSheetRows,
                     matchColIndex,
                     matchColumnLetter
-                  );
+                  )
+                );
+
+                const newMatches: CrossCheckRow[] = result.matches.map((m, idx) => {
+                  const matched = matchResults[idx];
                   return {
                     rowKey: `cc_${file.id}_${idx}_${Date.now()}`,
                     fileId: file.id,
@@ -1071,6 +1556,100 @@ export default function App() {
                   };
                 });
 
+                // Safe auto-write into target Column U when opt-in toggle is ON
+                let fileAutoWritten = 0;
+                const activeSpreadsheet = spreadsheetRef.current;
+                const activeTabTitle = selectedTabRef.current;
+                if (
+                  autoWriteTargetEnabledRef.current &&
+                  activeSpreadsheet?.spreadsheetId &&
+                  activeTabTitle &&
+                  latestSheetRows.length > 0
+                ) {
+                  const seenCells = new Set<string>();
+                  const duplicateCells = new Set<string>();
+                  for (const row of newMatches) {
+                    if (row.matchedSheetRowNumber === null) continue;
+                    const cellA1 = `${targetColumnLetter}${row.matchedSheetRowNumber}`;
+                    if (seenCells.has(cellA1)) {
+                      duplicateCells.add(cellA1);
+                    } else {
+                      seenCells.add(cellA1);
+                    }
+                  }
+
+                  const autoUpdates: Array<{
+                    idx: number;
+                    rowNumber: number;
+                    cellA1: string;
+                    value: string;
+                  }> = [];
+
+                  for (let idx = 0; idx < newMatches.length; idx++) {
+                    const row = newMatches[idx];
+                    const matched = matchResults[idx];
+                    const newVal = row.newHakmilikId.trim();
+                    if (matched.rowNumber === null || !matched.isUnique || !newVal) continue;
+
+                    const cellA1 = `${targetColumnLetter}${matched.rowNumber}`;
+                    if (duplicateCells.has(cellA1)) continue;
+
+                    const currentTargetVal = String(
+                      latestSheetRows[matched.rowNumber - 2]?.[targetColIndex] ?? ''
+                    ).trim();
+                    if (currentTargetVal.length > 0) continue;
+
+                    autoUpdates.push({
+                      idx,
+                      rowNumber: matched.rowNumber,
+                      cellA1,
+                      value: newVal,
+                    });
+                  }
+
+                  if (autoUpdates.length > 0) {
+                    try {
+                      await batchUpdateSheetCells(
+                        activeToken,
+                        activeSpreadsheet.spreadsheetId,
+                        activeTabTitle,
+                        autoUpdates.map((u) => ({ cellA1: u.cellA1, value: u.value }))
+                      );
+
+                      const updatedSheetRows = latestSheetRows.map((r) => [...r]);
+                      for (const u of autoUpdates) {
+                        const arrIdx = u.rowNumber - 2;
+                        if (arrIdx >= 0 && arrIdx < updatedSheetRows.length) {
+                          const rowArr = updatedSheetRows[arrIdx];
+                          while (rowArr.length <= targetColIndex) {
+                            rowArr.push('');
+                          }
+                          rowArr[targetColIndex] = u.value;
+                        }
+                        newMatches[u.idx] = {
+                          ...newMatches[u.idx],
+                          synced: true,
+                          matchedReason: `${newMatches[u.idx].matchedReason} · Auto-tulis ke ${u.cellA1}`,
+                        };
+                      }
+                      sheetRowsRef.current = updatedSheetRows;
+                      setSheetRows(updatedSheetRows);
+                      fileAutoWritten = autoUpdates.length;
+                      autoWrittenCount += autoUpdates.length;
+                    } catch (writeErr: unknown) {
+                      if (writeErr instanceof GoogleAuthExpiredError) {
+                        throw writeErr;
+                      }
+                      lastAutoWriteError =
+                        writeErr instanceof Error
+                          ? writeErr.message
+                          : 'Gagal menulis automatik ke Google Sheet.';
+                    }
+                  }
+                }
+
+                heldForReviewCount += newMatches.filter((r) => !r.synced).length;
+
                 setCrossCheckRows((prev) => [
                   ...prev.filter((r) => r.fileId !== file.id || r.synced),
                   ...newMatches,
@@ -1079,7 +1658,10 @@ export default function App() {
                   ...prev,
                   [file.id]: {
                     state: 'done',
-                    summary: result.documentSummary,
+                    summary:
+                      fileAutoWritten > 0
+                        ? `${result.documentSummary} (Auto-tulis ${fileAutoWritten} rekod ke Lajur ${targetColumnLetter})`
+                        : result.documentSummary,
                     rowCount: newMatches.length,
                   },
                 }));
@@ -1257,22 +1839,41 @@ export default function App() {
       }
 
       if (successCount > 0 && errorCount === 0) {
-        setBanner({
-          type: 'success',
-          text: isAuto
-            ? `Auto-ekstrak: ${successCount} fail PDF baharu selesai diproses dan dikeluarkan daripada senarai menunggu. Semak hasil di tab 03. Padanan & Sheet.`
-            : syncMode === 'crosscheck'
-            ? `${successCount} dokumen PDF selesai disemak silang dengan Lajur ${matchColumnLetter} dan dikeluarkan daripada senarai menunggu. Semak padanan sebelum melengkapkan Lajur ${targetColumnLetter}.`
-            : `${successCount} dokumen PDF berjaya diekstrak dan dikeluarkan daripada senarai menunggu. Semak data di jadual pratonton sebelum mengemas kini Google Sheet.`,
-        });
-        if (!isAuto) {
-          setActiveSection('preview');
-          setPreviewMode('new');
+        if (syncMode === 'crosscheck' && autoWrittenCount > 0) {
+          setBanner({
+            type: lastAutoWriteError ? 'info' : 'success',
+            text:
+              heldForReviewCount === 0 && !lastAutoWriteError
+                ? `Auto-tulis selesai: ${autoWrittenCount} rekod daripada ${successCount} fail PDF terus diisi ke Lajur ${targetColumnLetter} Google Sheet.`
+                : `${autoWrittenCount} rekod ditulis automatik ke Lajur ${targetColumnLetter}; ${heldForReviewCount} rekod ditahan di tab 03. Padanan & Sheet untuk semakan manual.${lastAutoWriteError ? ` (Ralat tulis: ${lastAutoWriteError})` : ''}`,
+          });
+          if (!isAuto) {
+            setActiveSection('preview');
+            setPreviewMode(heldForReviewCount === 0 && !lastAutoWriteError ? 'existing' : 'new');
+          }
+        } else {
+          setBanner({
+            type: lastAutoWriteError ? 'info' : 'success',
+            text: lastAutoWriteError
+              ? `${successCount} fail diekstrak tetapi gagal auto-tulis ke Sheet (${lastAutoWriteError}). Sila sahkan di tab 03. Padanan & Sheet.`
+              : isAuto
+              ? `Auto-ekstrak: ${successCount} fail PDF baharu selesai diproses dan dikeluarkan daripada senarai menunggu. Semak hasil di tab 03. Padanan & Sheet.`
+              : syncMode === 'crosscheck'
+              ? `${successCount} dokumen PDF selesai disemak silang dengan Lajur ${matchColumnLetter} dan dikeluarkan daripada senarai menunggu. Semak padanan sebelum melengkapkan Lajur ${targetColumnLetter}.`
+              : `${successCount} dokumen PDF berjaya diekstrak dan dikeluarkan daripada senarai menunggu. Semak data di jadual pratonton sebelum mengemas kini Google Sheet.`,
+          });
+          if (!isAuto) {
+            setActiveSection('preview');
+            setPreviewMode('new');
+          }
         }
       } else if (successCount > 0) {
         setBanner({
           type: 'info',
-          text: `${successCount} dokumen berjaya diekstrak, ${errorCount} gagal. Sila semak butiran ralat pada senarai PDF.`,
+          text:
+            autoWrittenCount > 0
+              ? `${successCount} fail berjaya (${autoWrittenCount} ditulis automatik ke Lajur ${targetColumnLetter}), ${errorCount} gagal.`
+              : `${successCount} dokumen berjaya diekstrak, ${errorCount} gagal. Sila semak butiran ralat pada senarai PDF.`,
         });
       } else if (errorCount > 0) {
         setBanner({
@@ -2143,7 +2744,7 @@ export default function App() {
                     </div>
 
                     {syncMode === 'crosscheck' ? (
-                      <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-3">
+                      <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
                         <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
                           <label className="block text-xs font-medium text-slate-600">
                             Lajur ID Hakmilik di Sheet (Padanan ID Lama PDF)
@@ -2202,6 +2803,32 @@ export default function App() {
                               </span>
                               <span className="mt-0.5 block text-slate-500">
                                 Langkau baris jika Lajur {targetColumnLetter} sudah mempunyai nilai.
+                              </span>
+                            </span>
+                          </label>
+                        </div>
+
+                        <div
+                          className={`flex flex-col justify-center rounded-lg border p-4 transition-colors ${
+                            autoWriteTargetEnabled
+                              ? 'border-emerald-700 bg-emerald-50/70'
+                              : 'border-slate-200 bg-slate-50'
+                          }`}
+                        >
+                          <label className="flex cursor-pointer items-start gap-2.5 text-xs text-slate-700">
+                            <input
+                              type="checkbox"
+                              checked={autoWriteTargetEnabled}
+                              onChange={(e) => setAutoWriteTargetEnabled(e.target.checked)}
+                              className="mt-0.5 h-4 w-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-700"
+                            />
+                            <span>
+                              <span className="font-medium text-slate-900">
+                                Auto-tulis Lajur {targetColumnLetter}
+                              </span>
+                              <span className="mt-0.5 block text-slate-500">
+                                Tulis terus selepas ekstrak jika padanan Lajur {matchColumnLetter}{' '}
+                                unik &amp; sel Lajur {targetColumnLetter} kosong.
                               </span>
                             </span>
                           </label>
@@ -2562,6 +3189,25 @@ export default function App() {
                             <span>Semak Folder Sekarang</span>
                           </button>
 
+                          {syncMode === 'crosscheck' && (
+                            <label
+                              className={`inline-flex h-9 cursor-pointer items-center gap-2 rounded-lg border px-3 text-xs font-medium whitespace-nowrap transition-colors ${
+                                autoWriteTargetEnabled
+                                  ? 'border-emerald-700 bg-emerald-50 text-emerald-900'
+                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                              }`}
+                              title={`Tulis terus ke Lajur ${targetColumnLetter} selepas ekstrak jika padanan Lajur ${matchColumnLetter} unik & sel Lajur ${targetColumnLetter} masih kosong`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={autoWriteTargetEnabled}
+                                onChange={(e) => setAutoWriteTargetEnabled(e.target.checked)}
+                                className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-700 focus:ring-emerald-700"
+                              />
+                              <span>Auto-tulis ke Lajur {targetColumnLetter}</span>
+                            </label>
+                          )}
+
                           {pendingPdfs.length > 0 && (
                             <button
                               type="button"
@@ -2600,12 +3246,19 @@ export default function App() {
                         <div className="text-xs text-slate-600 tabular-nums">
                           {autoWatchEnabled ? (
                             <span className="font-medium text-emerald-700">
-                              Auto-pantau aktif (fail baharu diproses automatik)
+                              Auto-pantau aktif (fail baharu diproses automatik
+                              {autoWriteTargetEnabled && syncMode === 'crosscheck'
+                                ? ` + auto-tulis Lajur ${targetColumnLetter}`
+                                : ''}
+                              )
                               {lastFolderCheckAt ? ` · Semakan terakhir: ${lastFolderCheckAt}` : ''}
                             </span>
                           ) : (
                             <span>
                               Auto-pantau tidak aktif
+                              {autoWriteTargetEnabled && syncMode === 'crosscheck'
+                                ? ` · Auto-tulis Lajur ${targetColumnLetter} aktif`
+                                : ''}
                               {lastFolderCheckAt ? ` · Semakan terakhir: ${lastFolderCheckAt}` : ''}
                             </span>
                           )}
