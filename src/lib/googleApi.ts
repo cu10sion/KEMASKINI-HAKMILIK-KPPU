@@ -159,7 +159,7 @@ export async function listFolderPdfs(token: string, folderId: string): Promise<D
       allFiles.push(...data.files);
     }
     pageToken = data.nextPageToken;
-  } while (pageToken && allFiles.length < 300);
+  } while (pageToken && allFiles.length < 1000);
 
   return allFiles;
 }
@@ -242,7 +242,7 @@ export async function readSheetValues(
   spreadsheetId: string,
   sheetTitle: string
 ): Promise<{ headers: string[]; rows: string[][] }> {
-  const safeRange = `'${sheetTitle.replace(/'/g, "''")}'!A1:ZZ2500`;
+  const safeRange = `'${sheetTitle.replace(/'/g, "''")}'!A:ZZ`;
   const res = await googleFetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(safeRange)}`,
     token

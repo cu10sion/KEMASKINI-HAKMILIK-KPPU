@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   CheckCircle2,
@@ -9,8 +9,11 @@ import {
   FolderOpen,
   Loader2,
   LogOut,
+  Pause,
+  Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Sparkles,
   Table2,
@@ -67,10 +70,19 @@ import {
 import { ColumnConfigPanel } from './components/ColumnConfigPanel';
 
 type WorkspaceSection = 'setup' | 'pdfs' | 'preview' | 'columns';
-type PdfFilter = 'all' | 'pending' | 'extracted' | 'in_sheet';
+type PdfFilter = 'pending' | 'extracted' | 'in_sheet' | 'all';
 type CrossCheckFilter = 'all' | 'ready' | 'unmatched' | 'filled';
 
 const PREFS_STORAGE_KEY = 'kppu_pdf_sheets_prefs_v2';
+const PROCESSED_PDFS_STORAGE_KEY = 'kppu_processed_pdfs_v1';
+const PREVIEW_STORAGE_KEY = 'kppu_unsynced_preview_v1';
+
+interface ProcessedPdfRecord {
+  id: string;
+  name: string;
+  folderId: string;
+  extractedAt: string;
+}
 
 interface SavedPrefs {
   syncMode?: SyncMode;
@@ -82,6 +94,8 @@ interface SavedPrefs {
   sheetTab?: string | null;
   columns?: ColumnDefinition[];
   customInstructions?: string;
+  autoWatchEnabled?: boolean;
+  pollIntervalSec?: number;
 }
 
 function loadSavedPrefs(): SavedPrefs {
@@ -92,6 +106,48 @@ function loadSavedPrefs(): SavedPrefs {
   } catch {
     return {};
   }
+}
+
+function loadProcessedPdfMap(): Record<string, ProcessedPdfRecord> {
+  try {
+    const raw = localStorage.getItem(PROCESSED_PDFS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, ProcessedPdfRecord>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function loadSavedPreview(): {
+  crossCheckRows: CrossCheckRow[];
+  extractedRows: ExtractedRow[];
+} {
+  try {
+    const raw = localStorage.getItem(PREVIEW_STORAGE_KEY);
+    if (!raw) return { crossCheckRows: [], extractedRows: [] };
+    const parsed = JSON.parse(raw) as {
+      crossCheckRows?: CrossCheckRow[];
+      extractedRows?: ExtractedRow[];
+    };
+    return {
+      crossCheckRows: Array.isArray(parsed.crossCheckRows) ? parsed.crossCheckRows : [],
+      extractedRows: Array.isArray(parsed.extractedRows) ? parsed.extractedRows : [],
+    };
+  } catch {
+    return { crossCheckRows: [], extractedRows: [] };
+  }
+}
+
+function isQuotaOrRateLimitError(message: string): boolean {
+  const low = message.toLowerCase();
+  return (
+    low.includes('429') ||
+    low.includes('resource_exhausted') ||
+    low.includes('quota') ||
+    low.includes('rate limit') ||
+    low.includes('terlalu banyak')
+  );
 }
 
 function formatBytes(bytesStr?: string): string {
@@ -120,6 +176,8 @@ function sanitizeColumnLetter(val: string, fallback: string): string {
 
 export default function App() {
   const initialPrefs = useMemo(() => loadSavedPrefs(), []);
+
+  const initialPreview = useMemo(() => loadSavedPreview(), []);
 
   const [needsAuth, setNeedsAuth] = useState(true);
   const [authChecking, setAuthChecking] = useState(true);
@@ -151,7 +209,24 @@ export default function App() {
   const [loadingPdfs, setLoadingPdfs] = useState(false);
   const [selectedPdfIds, setSelectedPdfIds] = useState<Record<string, boolean>>({});
   const [pdfSearch, setPdfSearch] = useState('');
-  const [pdfFilter, setPdfFilter] = useState<PdfFilter>('all');
+  const [pdfFilter, setPdfFilter] = useState<PdfFilter>('pending');
+
+  // Persisted processed PDF history (extracted PDFs are automatically removed from active list)
+  const [processedPdfMap, setProcessedPdfMap] = useState<Record<string, ProcessedPdfRecord>>(() =>
+    loadProcessedPdfMap()
+  );
+
+  // Auto-watch folder & auto-extract new PDFs state
+  const [autoWatchEnabled, setAutoWatchEnabled] = useState<boolean>(
+    initialPrefs.autoWatchEnabled ?? false
+  );
+  const [pollIntervalSec, setPollIntervalSec] = useState<number>(() => {
+    const saved = initialPrefs.pollIntervalSec;
+    return saved === 15 || saved === 30 || saved === 60 ? saved : 30;
+  });
+  const [isPollingFolder, setIsPollingFolder] = useState(false);
+  const [lastFolderCheckAt, setLastFolderCheckAt] = useState<string | null>(null);
+  const [autoWatchPausedReason, setAutoWatchPausedReason] = useState<string | null>(null);
 
   // Sheet target state
   const [spreadsheet, setSpreadsheet] = useState<SpreadsheetMetadata | null>(null);
@@ -161,6 +236,8 @@ export default function App() {
   const [sheetRows, setSheetRows] = useState<string[][]>([]);
   const [loadingSheet, setLoadingSheet] = useState(false);
   const [sheetEmptyTargetOnly, setSheetEmptyTargetOnly] = useState(false);
+  const [sheetSearch, setSheetSearch] = useState('');
+  const [sheetPage, setSheetPage] = useState(1);
 
   // Column schema & instructions (for append mode + extra AI instructions)
   const [columns, setColumns] = useState<ColumnDefinition[]>(() =>
@@ -176,9 +253,13 @@ export default function App() {
   const [extractionStatusMap, setExtractionStatusMap] = useState<
     Record<string, ExtractionStatus>
   >({});
-  const [crossCheckRows, setCrossCheckRows] = useState<CrossCheckRow[]>([]);
+  const [crossCheckRows, setCrossCheckRows] = useState<CrossCheckRow[]>(
+    initialPreview.crossCheckRows
+  );
   const [crossCheckFilter, setCrossCheckFilter] = useState<CrossCheckFilter>('all');
-  const [extractedRows, setExtractedRows] = useState<ExtractedRow[]>([]);
+  const [extractedRows, setExtractedRows] = useState<ExtractedRow[]>(
+    initialPreview.extractedRows
+  );
   const [batchProgress, setBatchProgress] = useState<{
     current: number;
     total: number;
@@ -195,6 +276,25 @@ export default function App() {
     type: 'success' | 'error' | 'info';
     text: string;
   } | null>(null);
+
+  // Concurrency & latest-state refs for background polling
+  const isExtractingRef = useRef(false);
+  const isPollingRef = useRef(false);
+  const processedPdfMapRef = useRef(processedPdfMap);
+  const extractionStatusMapRef = useRef(extractionStatusMap);
+  const sheetRowsRef = useRef(sheetRows);
+
+  useEffect(() => {
+    processedPdfMapRef.current = processedPdfMap;
+  }, [processedPdfMap]);
+
+  useEffect(() => {
+    extractionStatusMapRef.current = extractionStatusMap;
+  }, [extractionStatusMap]);
+
+  useEffect(() => {
+    sheetRowsRef.current = sheetRows;
+  }, [sheetRows]);
 
   const matchColIndex = useMemo(
     () => columnLetterToIndex(matchColumnLetter),
@@ -228,6 +328,8 @@ export default function App() {
         sheetTab: selectedTab || null,
         columns,
         customInstructions,
+        autoWatchEnabled,
+        pollIntervalSec,
       };
       localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
     } catch {
@@ -243,8 +345,32 @@ export default function App() {
     selectedTab,
     columns,
     customInstructions,
+    autoWatchEnabled,
+    pollIntervalSec,
     initialPrefs.spreadsheetId,
   ]);
+
+  // Persist extracted PDF IDs so they remain hidden from active list after page reload
+  useEffect(() => {
+    try {
+      localStorage.setItem(PROCESSED_PDFS_STORAGE_KEY, JSON.stringify(processedPdfMap));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [processedPdfMap]);
+
+  // Persist unsynced preview rows across reloads
+  useEffect(() => {
+    try {
+      const payload = {
+        crossCheckRows: crossCheckRows.filter((r) => !r.synced).slice(0, 500),
+        extractedRows: extractedRows.filter((r) => !r.synced).slice(0, 500),
+      };
+      localStorage.setItem(PREVIEW_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [crossCheckRows, extractedRows]);
 
   const handleAuthExpired = useCallback(() => {
     clearAccessToken();
@@ -547,6 +673,27 @@ export default function App() {
     [syncMode, existingFileIds, existingFileNames, crossCheckRows]
   );
 
+  const isPdfExtracted = useCallback(
+    (pdf: DrivePdfFile) =>
+      Boolean(processedPdfMap[pdf.id]) || extractionStatusMap[pdf.id]?.state === 'done',
+    [processedPdfMap, extractionStatusMap]
+  );
+
+  const pendingPdfs = useMemo(
+    () => pdfs.filter((pdf) => !isPdfAlreadyCompleted(pdf) && !isPdfExtracted(pdf)),
+    [pdfs, isPdfAlreadyCompleted, isPdfExtracted]
+  );
+
+  const extractedPdfsCount = useMemo(
+    () => pdfs.filter((pdf) => isPdfExtracted(pdf)).length,
+    [pdfs, isPdfExtracted]
+  );
+
+  const inSheetPdfsCount = useMemo(
+    () => pdfs.filter((pdf) => isPdfAlreadyCompleted(pdf)).length,
+    [pdfs, isPdfAlreadyCompleted]
+  );
+
   const filteredPdfs = useMemo(() => {
     return pdfs.filter((pdf) => {
       if (pdfSearch.trim()) {
@@ -554,13 +701,13 @@ export default function App() {
         if (!pdf.name.toLowerCase().includes(q)) return false;
       }
       const inSheet = isPdfAlreadyCompleted(pdf);
-      const status = extractionStatusMap[pdf.id]?.state ?? 'idle';
+      const extracted = isPdfExtracted(pdf);
       if (pdfFilter === 'in_sheet') return inSheet;
-      if (pdfFilter === 'extracted') return status === 'done';
-      if (pdfFilter === 'pending') return !inSheet && status !== 'done';
+      if (pdfFilter === 'extracted') return extracted;
+      if (pdfFilter === 'pending') return !inSheet && !extracted;
       return true;
     });
-  }, [pdfs, pdfSearch, pdfFilter, isPdfAlreadyCompleted, extractionStatusMap]);
+  }, [pdfs, pdfSearch, pdfFilter, isPdfAlreadyCompleted, isPdfExtracted]);
 
   const selectedPdfList = useMemo(
     () => pdfs.filter((p) => selectedPdfIds[p.id]),
@@ -636,197 +783,436 @@ export default function App() {
     });
   }, [unsyncedCrossCheckRows, crossCheckFilter, sheetRows, targetColIndex, skipExistingTarget]);
 
-  const extractFiles = async (targetFiles: DrivePdfFile[]) => {
-    const activeToken = getAccessToken() || token;
-    if (!activeToken) {
-      handleAuthExpired();
-      return;
-    }
-    if (targetFiles.length === 0) return;
-
-    setBanner(null);
-    let successCount = 0;
-    let errorCount = 0;
-
-    // Sample reference values from Column D (prioritizing rows where Column U is empty)
-    const prioritizedSampleValues =
-      syncMode === 'crosscheck'
-        ? [
-            ...sheetRows
-              .filter(
-                (r) =>
-                  String(r[matchColIndex] ?? '').trim().length > 0 &&
-                  !String(r[targetColIndex] ?? '').trim()
-              )
-              .map((r) => String(r[matchColIndex] ?? '').trim()),
-            ...sheetRows
-              .filter((r) => String(r[matchColIndex] ?? '').trim().length > 0)
-              .map((r) => String(r[matchColIndex] ?? '').trim()),
-          ].slice(0, 100)
-        : [];
-
-    for (let i = 0; i < targetFiles.length; i++) {
-      const file = targetFiles[i];
-      setBatchProgress({
-        current: i + 1,
-        total: targetFiles.length,
-        currentFileName: file.name,
-      });
-      setExtractionStatusMap((prev) => ({
+  const markPdfProcessed = useCallback(
+    (file: DrivePdfFile) => {
+      const folderId = selectedFolder?.id ?? '';
+      setProcessedPdfMap((prev) => ({
         ...prev,
-        [file.id]: { state: 'extracting' },
+        [file.id]: {
+          id: file.id,
+          name: file.name,
+          folderId,
+          extractedAt: new Date().toISOString(),
+        },
       }));
+      setSelectedPdfIds((prev) => {
+        if (!prev[file.id]) return prev;
+        const next = { ...prev };
+        delete next[file.id];
+        return next;
+      });
+    },
+    [selectedFolder]
+  );
+
+  const handleRestorePdf = useCallback((pdfId: string) => {
+    setProcessedPdfMap((prev) => {
+      if (!prev[pdfId]) return prev;
+      const next = { ...prev };
+      delete next[pdfId];
+      return next;
+    });
+    setExtractionStatusMap((prev) => {
+      if (!prev[pdfId]) return prev;
+      const next = { ...prev };
+      delete next[pdfId];
+      return next;
+    });
+  }, []);
+
+  const handleMarkAllPendingProcessed = useCallback(() => {
+    if (pendingPdfs.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const folderId = selectedFolder?.id ?? '';
+    setProcessedPdfMap((prev) => {
+      const next = { ...prev };
+      for (const pdf of pendingPdfs) {
+        next[pdf.id] = {
+          id: pdf.id,
+          name: pdf.name,
+          folderId,
+          extractedAt: nowIso,
+        };
+      }
+      return next;
+    });
+    setSelectedPdfIds({});
+    setBanner({
+      type: 'info',
+      text: `${pendingPdfs.length} fail PDF sedia ada ditandakan selesai supaya hanya fail baharu yang masuk ke folder akan auto-diekstrak.`,
+    });
+  }, [pendingPdfs, selectedFolder]);
+
+  const handleClearFolderProcessedHistory = useCallback(() => {
+    const folderId = selectedFolder?.id ?? '';
+    const folderPdfIds = new Set(pdfs.map((p) => p.id));
+    setProcessedPdfMap((prev) => {
+      const next: Record<string, ProcessedPdfRecord> = {};
+      for (const [id, rec] of Object.entries(prev)) {
+        const belongsToCurrent =
+          folderPdfIds.has(id) || (folderId && rec.folderId === folderId);
+        if (!belongsToCurrent) {
+          next[id] = rec;
+        }
+      }
+      return next;
+    });
+    setExtractionStatusMap((prev) => {
+      const next: Record<string, ExtractionStatus> = {};
+      for (const [id, st] of Object.entries(prev)) {
+        if (!folderPdfIds.has(id) || st.state === 'extracting') {
+          next[id] = st;
+        }
+      }
+      return next;
+    });
+    setPdfFilter('pending');
+  }, [selectedFolder, pdfs]);
+
+  const extractFiles = useCallback(
+    async (targetFiles: DrivePdfFile[], options?: { isAuto?: boolean }) => {
+      if (isExtractingRef.current) return;
+      const activeToken = getAccessToken() || token;
+      if (!activeToken) {
+        handleAuthExpired();
+        return;
+      }
+      if (targetFiles.length === 0) return;
+
+      const isAuto = Boolean(options?.isAuto);
+      isExtractingRef.current = true;
+      if (!isAuto) {
+        setBanner(null);
+      }
+
+      let successCount = 0;
+      let errorCount = 0;
+      let quotaHit = false;
+
+      const currentSheetRows = sheetRowsRef.current;
+
+      // Sample reference values from Column D (prioritizing rows where Column U is empty)
+      const prioritizedSampleValues =
+        syncMode === 'crosscheck'
+          ? [
+              ...currentSheetRows
+                .filter(
+                  (r) =>
+                    String(r[matchColIndex] ?? '').trim().length > 0 &&
+                    !String(r[targetColIndex] ?? '').trim()
+                )
+                .map((r) => String(r[matchColIndex] ?? '').trim()),
+              ...currentSheetRows
+                .filter((r) => String(r[matchColIndex] ?? '').trim().length > 0)
+                .map((r) => String(r[matchColIndex] ?? '').trim()),
+            ].slice(0, 100)
+          : [];
 
       try {
-        if (syncMode === 'crosscheck') {
-          const result = await extractCrossCheckViaServer(activeToken, {
-            fileId: file.id,
-            fileName: file.name,
-            matchColumnLetter,
-            matchColumnHeader: matchColumnHeaderName,
-            targetColumnLetter,
-            targetColumnHeader: targetColumnHeaderName,
-            sampleMatchValues: Array.from(new Set(prioritizedSampleValues)),
-            customInstructions,
+        for (let i = 0; i < targetFiles.length; i++) {
+          const file = targetFiles[i];
+          setBatchProgress({
+            current: i + 1,
+            total: targetFiles.length,
+            currentFileName: file.name,
           });
-
-          const newMatches: CrossCheckRow[] = result.matches.map((m, idx) => {
-            const matched = findBestSheetRowMatch(
-              m.matchValue,
-              m.alternativeIdentifiers,
-              file.name,
-              sheetRows,
-              matchColIndex,
-              matchColumnLetter
-            );
-            return {
-              rowKey: `cc_${file.id}_${idx}_${Date.now()}`,
-              fileId: file.id,
-              fileName: file.name,
-              documentSummary: result.documentSummary,
-              extractedMatchValue: m.matchValue,
-              alternativeIdentifiers: m.alternativeIdentifiers,
-              newHakmilikId: m.newHakmilikId,
-              evidence: m.evidence,
-              matchedSheetRowNumber: matched.rowNumber,
-              matchedReason: matched.reason,
-              synced: false,
-            };
-          });
-
-          setCrossCheckRows((prev) => [
-            ...prev.filter((r) => r.fileId !== file.id || r.synced),
-            ...newMatches,
-          ]);
           setExtractionStatusMap((prev) => ({
             ...prev,
-            [file.id]: {
-              state: 'done',
-              summary: result.documentSummary,
-              rowCount: newMatches.length,
-            },
+            [file.id]: { state: 'extracting' },
           }));
-          successCount++;
-        } else {
-          const result = await extractPdfViaServer(activeToken, {
-            fileId: file.id,
-            fileName: file.name,
-            columns,
-            customInstructions,
-          });
 
-          const nowLabel = new Date().toLocaleString('ms-MY', {
-            day: '2-digit',
-            month: '2-digit',
-            year: 'numeric',
+          try {
+            if (syncMode === 'crosscheck') {
+              const result = await extractCrossCheckViaServer(activeToken, {
+                fileId: file.id,
+                fileName: file.name,
+                matchColumnLetter,
+                matchColumnHeader: matchColumnHeaderName,
+                targetColumnLetter,
+                targetColumnHeader: targetColumnHeaderName,
+                sampleMatchValues: Array.from(new Set(prioritizedSampleValues)),
+                customInstructions,
+              });
+
+              const latestSheetRows = sheetRowsRef.current;
+              const newMatches: CrossCheckRow[] = result.matches.map((m, idx) => {
+                const matched = findBestSheetRowMatch(
+                  m.matchValue,
+                  m.alternativeIdentifiers,
+                  file.name,
+                  latestSheetRows,
+                  matchColIndex,
+                  matchColumnLetter
+                );
+                return {
+                  rowKey: `cc_${file.id}_${idx}_${Date.now()}`,
+                  fileId: file.id,
+                  fileName: file.name,
+                  documentSummary: result.documentSummary,
+                  extractedMatchValue: m.matchValue,
+                  alternativeIdentifiers: m.alternativeIdentifiers,
+                  newHakmilikId: m.newHakmilikId,
+                  evidence: m.evidence,
+                  matchedSheetRowNumber: matched.rowNumber,
+                  matchedReason: matched.reason,
+                  synced: false,
+                };
+              });
+
+              setCrossCheckRows((prev) => [
+                ...prev.filter((r) => r.fileId !== file.id || r.synced),
+                ...newMatches,
+              ]);
+              setExtractionStatusMap((prev) => ({
+                ...prev,
+                [file.id]: {
+                  state: 'done',
+                  summary: result.documentSummary,
+                  rowCount: newMatches.length,
+                },
+              }));
+              markPdfProcessed(file);
+              successCount++;
+            } else {
+              const result = await extractPdfViaServer(activeToken, {
+                fileId: file.id,
+                fileName: file.name,
+                columns,
+                customInstructions,
+              });
+
+              const nowLabel = new Date().toLocaleString('ms-MY', {
+                day: '2-digit',
+                month: '2-digit',
+                year: 'numeric',
+                hour: '2-digit',
+                minute: '2-digit',
+              });
+
+              const newRows: ExtractedRow[] = result.rows.map((rawValues, rIdx) => {
+                const filledValues: Record<string, string> = {};
+                for (const col of columns) {
+                  if (col.systemKey === 'fileName') {
+                    filledValues[col.name] = file.name;
+                  } else if (col.systemKey === 'fileId') {
+                    filledValues[col.name] = file.id;
+                  } else if (col.systemKey === 'updatedAt') {
+                    filledValues[col.name] = nowLabel;
+                  } else {
+                    filledValues[col.name] = rawValues[col.name] ?? '';
+                  }
+                }
+                return {
+                  rowKey: `${file.id}_${rIdx}_${Date.now()}`,
+                  fileId: file.id,
+                  fileName: file.name,
+                  documentSummary: result.documentSummary,
+                  values: filledValues,
+                  synced: false,
+                };
+              });
+
+              setExtractedRows((prev) => [
+                ...prev.filter((r) => r.fileId !== file.id || r.synced),
+                ...newRows,
+              ]);
+              setExtractionStatusMap((prev) => ({
+                ...prev,
+                [file.id]: {
+                  state: 'done',
+                  summary: result.documentSummary,
+                  rowCount: newRows.length,
+                },
+              }));
+              markPdfProcessed(file);
+              successCount++;
+            }
+          } catch (err: unknown) {
+            if (err instanceof GoogleAuthExpiredError) {
+              setBatchProgress(null);
+              if (isAuto) {
+                setAutoWatchEnabled(false);
+              }
+              handleAuthExpired();
+              return;
+            }
+            const errMsg = err instanceof Error ? err.message : 'Gagal mengekstrak PDF.';
+            errorCount++;
+            setExtractionStatusMap((prev) => ({
+              ...prev,
+              [file.id]: {
+                state: 'error',
+                message: errMsg,
+              },
+            }));
+
+            if (isAuto && isQuotaOrRateLimitError(errMsg)) {
+              quotaHit = true;
+              setAutoWatchEnabled(false);
+              setAutoWatchPausedReason(
+                'Auto-pantau dijeda kerana had kuota API Gemini (429). Tunggu seketika sebelum menyambung semula.'
+              );
+              break;
+            }
+          }
+
+          // Polite pause between files to avoid bursting free-tier RPM limits
+          if (i < targetFiles.length - 1 && (isAuto || targetFiles.length > 1)) {
+            await new Promise((resolve) => setTimeout(resolve, 1200));
+          }
+        }
+      } finally {
+        isExtractingRef.current = false;
+        setBatchProgress(null);
+        if (!isAuto) {
+          setSelectedPdfIds({});
+        }
+      }
+
+      if (quotaHit) {
+        setBanner({
+          type: 'error',
+          text:
+            successCount > 0
+              ? `Auto-ekstrak memproses ${successCount} fail sebelum dijeda kerana had kuota API Gemini.`
+              : 'Auto-ekstrak dijeda sementara kerana had kuota API Gemini (429).',
+        });
+        return;
+      }
+
+      if (successCount > 0 && errorCount === 0) {
+        setBanner({
+          type: 'success',
+          text: isAuto
+            ? `Auto-ekstrak: ${successCount} fail PDF baharu selesai diproses dan dikeluarkan daripada senarai menunggu. Semak hasil di tab 03. Padanan & Sheet.`
+            : syncMode === 'crosscheck'
+            ? `${successCount} dokumen PDF selesai disemak silang dengan Lajur ${matchColumnLetter} dan dikeluarkan daripada senarai menunggu. Semak padanan sebelum melengkapkan Lajur ${targetColumnLetter}.`
+            : `${successCount} dokumen PDF berjaya diekstrak dan dikeluarkan daripada senarai menunggu. Semak data di jadual pratonton sebelum mengemas kini Google Sheet.`,
+        });
+        if (!isAuto) {
+          setActiveSection('preview');
+          setPreviewMode('new');
+        }
+      } else if (successCount > 0) {
+        setBanner({
+          type: 'info',
+          text: `${successCount} dokumen berjaya diekstrak, ${errorCount} gagal. Sila semak butiran ralat pada senarai PDF.`,
+        });
+      } else if (errorCount > 0) {
+        setBanner({
+          type: 'error',
+          text: `Pengekstrakan gagal bagi ${errorCount} dokumen. Sila semak mesej ralat pada baris fail.`,
+        });
+      }
+    },
+    [
+      token,
+      handleAuthExpired,
+      syncMode,
+      matchColIndex,
+      targetColIndex,
+      matchColumnLetter,
+      matchColumnHeaderName,
+      targetColumnLetter,
+      targetColumnHeaderName,
+      customInstructions,
+      columns,
+      markPdfProcessed,
+    ]
+  );
+
+  const checkFolderForNewPdfs = useCallback(
+    async (triggerSource: 'auto' | 'manual') => {
+      const activeToken = getAccessToken() || token;
+      const folderId = selectedFolder?.id;
+      if (!activeToken || !folderId || needsAuth) return;
+      if (isPollingRef.current || isExtractingRef.current) return;
+
+      isPollingRef.current = true;
+      if (triggerSource === 'manual') {
+        setIsPollingFolder(true);
+      }
+
+      try {
+        const files = await listFolderPdfs(activeToken, folderId);
+        setPdfs(files);
+        setSelectedPdfIds((prev) => {
+          const validIds = new Set(files.map((f) => f.id));
+          const next: Record<string, boolean> = {};
+          for (const [id, val] of Object.entries(prev)) {
+            if (val && validIds.has(id)) next[id] = true;
+          }
+          return next;
+        });
+        setLastFolderCheckAt(
+          new Date().toLocaleTimeString('ms-MY', {
             hour: '2-digit',
             minute: '2-digit',
+            second: '2-digit',
+          })
+        );
+
+        if (triggerSource === 'auto' || autoWatchEnabled) {
+          const newPendingFiles = files.filter((file) => {
+            if (processedPdfMapRef.current[file.id]) return false;
+            const st = extractionStatusMapRef.current[file.id]?.state;
+            if (st === 'done' || st === 'extracting' || st === 'error') return false;
+            if (isPdfAlreadyCompleted(file)) return false;
+            return true;
           });
 
-          const newRows: ExtractedRow[] = result.rows.map((rawValues, rIdx) => {
-            const filledValues: Record<string, string> = {};
-            for (const col of columns) {
-              if (col.systemKey === 'fileName') {
-                filledValues[col.name] = file.name;
-              } else if (col.systemKey === 'fileId') {
-                filledValues[col.name] = file.id;
-              } else if (col.systemKey === 'updatedAt') {
-                filledValues[col.name] = nowLabel;
-              } else {
-                filledValues[col.name] = rawValues[col.name] ?? '';
-              }
-            }
-            return {
-              rowKey: `${file.id}_${rIdx}_${Date.now()}`,
-              fileId: file.id,
-              fileName: file.name,
-              documentSummary: result.documentSummary,
-              values: filledValues,
-              synced: false,
-            };
-          });
-
-          setExtractedRows((prev) => [
-            ...prev.filter((r) => r.fileId !== file.id || r.synced),
-            ...newRows,
-          ]);
-          setExtractionStatusMap((prev) => ({
-            ...prev,
-            [file.id]: {
-              state: 'done',
-              summary: result.documentSummary,
-              rowCount: newRows.length,
-            },
-          }));
-          successCount++;
+          if (newPendingFiles.length > 0) {
+            await extractFiles(newPendingFiles, { isAuto: true });
+          }
         }
       } catch (err: unknown) {
         if (err instanceof GoogleAuthExpiredError) {
-          setBatchProgress(null);
+          setAutoWatchEnabled(false);
           handleAuthExpired();
           return;
         }
-        errorCount++;
-        setExtractionStatusMap((prev) => ({
-          ...prev,
-          [file.id]: {
-            state: 'error',
-            message: err instanceof Error ? err.message : 'Gagal mengekstrak PDF.',
-          },
-        }));
+        if (triggerSource === 'manual') {
+          setBanner({
+            type: 'error',
+            text: err instanceof Error ? err.message : 'Gagal menyemak folder Google Drive.',
+          });
+        }
+      } finally {
+        isPollingRef.current = false;
+        if (triggerSource === 'manual') {
+          setIsPollingFolder(false);
+        }
       }
-    }
+    },
+    [
+      token,
+      selectedFolder,
+      needsAuth,
+      autoWatchEnabled,
+      isPdfAlreadyCompleted,
+      extractFiles,
+      handleAuthExpired,
+    ]
+  );
 
-    setBatchProgress(null);
-    setSelectedPdfIds({});
+  // Background polling timer when Auto-Pantau is active
+  useEffect(() => {
+    if (!autoWatchEnabled || !token || !selectedFolder?.id || needsAuth) return;
 
-    if (successCount > 0 && errorCount === 0) {
-      setBanner({
-        type: 'success',
-        text:
-          syncMode === 'crosscheck'
-            ? `${successCount} dokumen PDF selesai disemak silang dengan Lajur ${matchColumnLetter}. Semak padanan dan ID Hakmilik Baru sebelum melengkapkan Lajur ${targetColumnLetter}.`
-            : `${successCount} dokumen PDF berjaya diekstrak. Semak data di jadual pratonton sebelum mengemas kini Google Sheet.`,
-      });
-      setActiveSection('preview');
-      setPreviewMode('new');
-    } else if (successCount > 0) {
-      setBanner({
-        type: 'info',
-        text: `${successCount} dokumen berjaya diekstrak, ${errorCount} gagal. Sila semak butiran ralat pada senarai PDF.`,
-      });
-    } else if (errorCount > 0) {
-      setBanner({
-        type: 'error',
-        text: `Pengekstrakan gagal bagi ${errorCount} dokumen. Sila semak mesej ralat pada baris fail.`,
-      });
-    }
-  };
+    void checkFolderForNewPdfs('auto');
+    const timerId = window.setInterval(() => {
+      void checkFolderForNewPdfs('auto');
+    }, pollIntervalSec * 1000);
+
+    return () => {
+      window.clearInterval(timerId);
+    };
+  }, [autoWatchEnabled, token, selectedFolder?.id, needsAuth, pollIntervalSec, checkFolderForNewPdfs]);
 
   const handleSelectAllPending = () => {
     const next: Record<string, boolean> = {};
     for (const pdf of filteredPdfs) {
-      if (!isPdfAlreadyCompleted(pdf)) {
+      if (!isPdfAlreadyCompleted(pdf) && !isPdfExtracted(pdf)) {
         next[pdf.id] = true;
       }
     }
@@ -853,6 +1239,27 @@ export default function App() {
       matchedSheetRowNumber: matched.rowNumber,
       matchedReason: matched.reason,
     });
+  };
+
+  const handleRematchAll = () => {
+    setCrossCheckRows((prev) =>
+      prev.map((row) => {
+        if (row.synced) return row;
+        const matched = findBestSheetRowMatch(
+          row.extractedMatchValue,
+          row.alternativeIdentifiers,
+          row.fileName,
+          sheetRows,
+          matchColIndex,
+          matchColumnLetter
+        );
+        return {
+          ...row,
+          matchedSheetRowNumber: matched.rowNumber,
+          matchedReason: matched.reason,
+        };
+      })
+    );
   };
 
   const handleDeleteCrossCheckRow = (rowKey: string) => {
@@ -997,9 +1404,9 @@ export default function App() {
       if (unsyncedCrossCheckRows.length === 0) return;
       const headers = [
         'Fail PDF',
-        `Nilai Padanan PDF (Lajur ${matchColumnLetter})`,
+        `ID Hakmilik Lama PDF (Padanan Lajur ${matchColumnLetter})`,
         'Baris Google Sheet',
-        `Nilai Lajur ${matchColumnLetter} di Sheet`,
+        `ID Hakmilik di Lajur ${matchColumnLetter} (Sheet)`,
         `Nilai Semasa Lajur ${targetColumnLetter}`,
         `ID Hakmilik Baru (Lajur ${targetColumnLetter})`,
         'Bukti / Petikan PDF',
@@ -1055,17 +1462,36 @@ export default function App() {
   const previewCount =
     syncMode === 'crosscheck' ? unsyncedCrossCheckRows.length : unsyncedAppendRows.length;
 
+  const SHEET_PAGE_SIZE = 200;
+
   const displayedSheetRows = useMemo(() => {
+    const q = sheetSearch.trim().toLowerCase();
     return sheetRows
       .map((row, idx) => ({ row, rowNumber: idx + 2 }))
       .filter((item) => {
-        if (!sheetEmptyTargetOnly) return true;
-        return (
-          String(item.row[matchColIndex] ?? '').trim().length > 0 &&
-          !String(item.row[targetColIndex] ?? '').trim()
-        );
+        if (sheetEmptyTargetOnly) {
+          const hasMatch = String(item.row[matchColIndex] ?? '').trim().length > 0;
+          const hasTarget = String(item.row[targetColIndex] ?? '').trim().length > 0;
+          if (!hasMatch || hasTarget) return false;
+        }
+        if (q) {
+          const hit = item.row.some((cell) => String(cell ?? '').toLowerCase().includes(q));
+          if (!hit && !String(item.rowNumber).includes(q)) return false;
+        }
+        return true;
       });
-  }, [sheetRows, sheetEmptyTargetOnly, matchColIndex, targetColIndex]);
+  }, [sheetRows, sheetEmptyTargetOnly, sheetSearch, matchColIndex, targetColIndex]);
+
+  const totalSheetPages = Math.max(1, Math.ceil(displayedSheetRows.length / SHEET_PAGE_SIZE));
+  const safeSheetPage = Math.min(sheetPage, totalSheetPages);
+  const paginatedSheetRows = useMemo(() => {
+    const start = (safeSheetPage - 1) * SHEET_PAGE_SIZE;
+    return displayedSheetRows.slice(start, start + SHEET_PAGE_SIZE);
+  }, [displayedSheetRows, safeSheetPage]);
+
+  useEffect(() => {
+    setSheetPage(1);
+  }, [sheetSearch, sheetEmptyTargetOnly, selectedTab]);
 
   return (
     <div id="top" className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
@@ -1168,12 +1594,12 @@ export default function App() {
               Semakan Silang Lajur D ke Lajur U · Google Drive & Sheets
             </p>
             <h1 className="mt-2 max-w-2xl text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl [text-wrap:balance]">
-              Padankan dokumen PDF daripada Google Drive ke Lajur D dan lengkapkan ID Hakmilik Baru di Lajur U
+              Jika ID Hakmilik Lama di PDF sama dengan Lajur D, lengkapkan ID Hakmilik Baru di Lajur U
             </h1>
             <p className="mt-3 max-w-2xl text-sm leading-relaxed text-slate-600">
-              Log masuk dengan akaun Google untuk membaca folder PDF anda, menyemak silang rekod
-              dengan Lajur D dalam Google Sheet, mengekstrak ID Hakmilik Baru, dan mengisi Lajur U
-              secara tepat setelah pengesahan.
+              Log masuk dengan akaun Google untuk membaca folder PDF anda, memadankan ID Hakmilik
+              Lama daripada PDF dengan ID Hakmilik di Lajur D Google Sheet, mengekstrak ID Hakmilik
+              Baru, dan mengisi Lajur U secara tepat setelah pengesahan.
             </p>
 
             {authError && (
@@ -1243,7 +1669,11 @@ export default function App() {
                 {selectedFolder ? selectedFolder.name : 'Belum dipilih'}
               </div>
               <div className="mt-0.5 text-xs text-slate-500 tabular-nums">
-                {selectedFolder ? `${pdfs.length} dokumen PDF ditemui` : 'Pilih folder PDF'}
+                {selectedFolder
+                  ? `${pendingPdfs.length} menunggu · ${extractedPdfsCount} diekstrak${
+                      autoWatchEnabled ? ' · Auto-pantau aktif' : ''
+                    }`
+                  : 'Pilih folder PDF'}
               </div>
             </div>
 
@@ -1312,7 +1742,7 @@ export default function App() {
             {(
               [
                 ['setup', '01. Sumber'],
-                ['pdfs', `02. PDF (${pdfs.length})`],
+                ['pdfs', `02. PDF (${pendingPdfs.length})`],
                 ['preview', `03. Padanan (${previewCount})`],
                 ['columns', '04. Lajur'],
               ] as const
@@ -1364,7 +1794,9 @@ export default function App() {
                     <FileText className="h-4 w-4 shrink-0" />
                     <span>02. Senarai PDF</span>
                   </span>
-                  <span className="font-mono text-xs opacity-80 tabular-nums">{pdfs.length}</span>
+                  <span className="font-mono text-xs opacity-80 tabular-nums">
+                    {pendingPdfs.length}
+                  </span>
                 </button>
 
                 <button
@@ -1429,8 +1861,8 @@ export default function App() {
                           Mod Kemas Kini Google Sheet
                         </h2>
                         <p className="mt-0.5 text-xs text-slate-500">
-                          Semak silang data daripada PDF dengan Lajur {matchColumnLetter} dan
-                          lengkapkan ID Hakmilik Baru di Lajur {targetColumnLetter}.
+                          Jika ID Hakmilik Lama di PDF sama dengan ID Hakmilik di Lajur{' '}
+                          {matchColumnLetter}, isi ID Hakmilik Baru di Lajur {targetColumnLetter}.
                         </p>
                       </div>
 
@@ -1464,7 +1896,7 @@ export default function App() {
                       <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-3">
                         <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
                           <label className="block text-xs font-medium text-slate-600">
-                            Lajur Cross-Check dalam Sheet
+                            Lajur ID Hakmilik di Sheet (Padanan ID Lama PDF)
                           </label>
                           <div className="mt-2 flex items-center gap-2">
                             <input
@@ -1479,7 +1911,7 @@ export default function App() {
                             <span className="truncate text-xs text-slate-700">
                               {sheetHeaders[matchColIndex]
                                 ? `(${sheetHeaders[matchColIndex]})`
-                                : '(Rujukan dari PDF)'}
+                                : '(ID Hakmilik Lama)'}
                             </span>
                           </div>
                         </div>
@@ -1772,22 +2204,22 @@ export default function App() {
                       </h2>
                       <p className="mt-1 text-xs text-slate-500">
                         {syncMode === 'crosscheck'
-                          ? `Tandakan fail PDF untuk mengekstrak ID Hakmilik Baru dan memadankan dengan Lajur ${matchColumnLetter} (${matchColumnHeaderName}).`
-                          : 'Tandakan dokumen yang ingin dibaca dan klik "Ekstrak Data PDF".'}
+                          ? `PDF yang telah diekstrak akan dikeluarkan secara automatik daripada senarai menunggu. Semak hasil di 03. Padanan & Sheet sebelum mengisi Lajur ${targetColumnLetter}.`
+                          : 'PDF yang telah diekstrak akan dikeluarkan secara automatik daripada senarai menunggu. Semak hasil di 03. Padanan & Sheet.'}
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <button
                         type="button"
                         onClick={handleSelectAllPending}
-                        disabled={pdfs.length === 0 || Boolean(batchProgress)}
+                        disabled={pendingPdfs.length === 0 || Boolean(batchProgress)}
                         className="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
                       >
                         Pilih Belum Diproses
                       </button>
                       <button
                         type="button"
-                        onClick={() => void extractFiles(selectedPdfList)}
+                        onClick={() => void extractFiles(selectedPdfList, { isAuto: false })}
                         disabled={selectedPdfList.length === 0 || Boolean(batchProgress)}
                         className="inline-flex h-9 items-center gap-2 rounded-lg bg-emerald-700 px-4 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
                       >
@@ -1805,6 +2237,113 @@ export default function App() {
                     </div>
                   </div>
 
+                  {/* Auto-Monitor & Auto-Extract Folder Bar */}
+                  {selectedFolder && (
+                    <div className="border-b border-slate-200 bg-slate-50 px-6 py-3.5">
+                      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAutoWatchPausedReason(null);
+                              setAutoWatchEnabled((prev) => !prev);
+                            }}
+                            className={`inline-flex h-9 items-center gap-2 rounded-lg px-3.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                              autoWatchEnabled
+                                ? 'bg-slate-900 text-white hover:bg-slate-800'
+                                : 'border border-slate-300 bg-white text-slate-800 hover:bg-slate-100'
+                            }`}
+                          >
+                            {autoWatchEnabled ? (
+                              <>
+                                <Pause className="h-3.5 w-3.5" />
+                                <span>Hentikan Auto-Pantau</span>
+                              </>
+                            ) : (
+                              <>
+                                <Play className="h-3.5 w-3.5" />
+                                <span>Aktifkan Auto-Pantau Folder</span>
+                              </>
+                            )}
+                          </button>
+
+                          <select
+                            value={pollIntervalSec}
+                            onChange={(e) => setPollIntervalSec(Number(e.target.value))}
+                            aria-label="Sela masa semakan folder automatik"
+                            className="h-9 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 focus:border-emerald-700 focus:outline-none"
+                          >
+                            <option value={15}>Semak setiap 15 saat</option>
+                            <option value={30}>Semak setiap 30 saat</option>
+                            <option value={60}>Semak setiap 60 saat</option>
+                          </select>
+
+                          <button
+                            type="button"
+                            onClick={() => void checkFolderForNewPdfs('manual')}
+                            disabled={isPollingFolder || Boolean(batchProgress)}
+                            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap"
+                          >
+                            <RefreshCw
+                              className={`h-3.5 w-3.5 ${isPollingFolder ? 'animate-spin' : ''}`}
+                            />
+                            <span>Semak Folder Sekarang</span>
+                          </button>
+
+                          {pendingPdfs.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={handleMarkAllPendingProcessed}
+                              disabled={Boolean(batchProgress)}
+                              className="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap"
+                              title="Tanda semua PDF sedia ada sebagai selesai supaya hanya PDF baharu yang masuk selepas ini akan diekstrak secara automatik"
+                            >
+                              Abai Sedia Ada ({pendingPdfs.length})
+                            </button>
+                          )}
+
+                          {extractedPdfsCount > 0 && pdfFilter === 'extracted' && (
+                            <button
+                              type="button"
+                              onClick={handleClearFolderProcessedHistory}
+                              disabled={Boolean(batchProgress)}
+                              className="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap"
+                            >
+                              Kosongkan Sejarah Ekstrak
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="text-xs text-slate-600 tabular-nums">
+                          {autoWatchEnabled ? (
+                            <span className="font-medium text-emerald-700">
+                              Auto-pantau aktif (fail baharu diproses automatik)
+                              {lastFolderCheckAt ? ` · Semakan terakhir: ${lastFolderCheckAt}` : ''}
+                            </span>
+                          ) : (
+                            <span>
+                              Auto-pantau tidak aktif
+                              {lastFolderCheckAt ? ` · Semakan terakhir: ${lastFolderCheckAt}` : ''}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {autoWatchPausedReason && (
+                        <div className="mt-2.5 flex items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                          <span>{autoWatchPausedReason}</span>
+                          <button
+                            type="button"
+                            onClick={() => setAutoWatchPausedReason(null)}
+                            className="shrink-0 font-medium underline underline-offset-2"
+                          >
+                            Tutup
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {/* Filter & Search Toolbar */}
                   <div className="flex flex-col gap-3 border-b border-slate-100 bg-slate-50/70 px-6 py-3 sm:flex-row sm:items-center sm:justify-between">
                     <div className="relative flex-1 sm:max-w-xs">
@@ -1821,10 +2360,10 @@ export default function App() {
                     <div className="flex items-center gap-1 overflow-x-auto rounded-lg bg-slate-200/70 p-1">
                       {(
                         [
-                          ['all', 'Semua'],
-                          ['pending', 'Belum Diproses'],
-                          ['extracted', 'Diekstrak'],
-                          ['in_sheet', 'Selesai'],
+                          ['pending', `Belum Diekstrak (${pendingPdfs.length})`],
+                          ['extracted', `Telah Diekstrak (${extractedPdfsCount})`],
+                          ['in_sheet', `Selesai di Sheet (${inSheetPdfsCount})`],
+                          ['all', `Semua (${pdfs.length})`],
                         ] as const
                       ).map(([val, label]) => (
                         <button
@@ -1884,9 +2423,38 @@ export default function App() {
                     </div>
                   ) : filteredPdfs.length === 0 ? (
                     <div className="p-12 text-center text-sm text-slate-500">
-                      {pdfs.length === 0
-                        ? 'Tiada dokumen PDF ditemui dalam folder ini.'
-                        : 'Tiada dokumen PDF sepadan dengan carian atau penapis semasa.'}
+                      {pdfs.length === 0 ? (
+                        'Tiada dokumen PDF ditemui dalam folder ini.'
+                      ) : pdfFilter === 'pending' && !pdfSearch.trim() ? (
+                        <div className="space-y-3">
+                          <p className="font-medium text-slate-700">
+                            Tiada PDF menunggu. Semua {pdfs.length} fail dalam folder telah diekstrak dan dikeluarkan daripada senarai ini.
+                          </p>
+                          <div className="flex flex-wrap items-center justify-center gap-2">
+                            {previewCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setActiveSection('preview')}
+                                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-4 text-xs font-medium text-white hover:bg-emerald-800"
+                              >
+                                <Table2 className="h-3.5 w-3.5" />
+                                <span>Semak 03. Padanan & Sheet ({previewCount})</span>
+                              </button>
+                            )}
+                            {extractedPdfsCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setPdfFilter('extracted')}
+                                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                              >
+                                <span>Lihat Fail Telah Diekstrak ({extractedPdfsCount})</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ) : (
+                        'Tiada dokumen PDF sepadan dengan carian atau penapis semasa.'
+                      )}
                     </div>
                   ) : (
                     <div className="overflow-x-auto">
@@ -1916,12 +2484,13 @@ export default function App() {
                             <th className="w-28 px-3 py-2.5 text-right">Saiz</th>
                             <th className="w-32 px-3 py-2.5">Tarikh Ubah</th>
                             <th className="w-44 px-3 py-2.5">Status</th>
-                            <th className="w-36 px-4 py-2.5 text-right">Tindakan</th>
+                            <th className="w-48 px-4 py-2.5 text-right">Tindakan</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
                           {filteredPdfs.map((pdf) => {
                             const completed = isPdfAlreadyCompleted(pdf);
+                            const extracted = isPdfExtracted(pdf);
                             const exStatus = extractionStatusMap[pdf.id];
                             const isExtracting = exStatus?.state === 'extracting';
 
@@ -1993,24 +2562,38 @@ export default function App() {
                                       <CheckCircle2 className="h-3.5 w-3.5" />
                                       <span>Dikemaskini di Sheet</span>
                                     </span>
-                                  ) : exStatus?.state === 'done' ? (
+                                  ) : extracted ? (
                                     <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700">
                                       <CheckCircle2 className="h-3.5 w-3.5" />
-                                      <span>Sedia di Padanan</span>
+                                      <span>Telah Diekstrak</span>
                                     </span>
                                   ) : (
                                     <span className="text-slate-500">Belum Diproses</span>
                                   )}
                                 </td>
                                 <td className="px-4 py-2.5 text-right">
-                                  <button
-                                    type="button"
-                                    onClick={() => void extractFiles([pdf])}
-                                    disabled={Boolean(batchProgress)}
-                                    className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
-                                  >
-                                    {exStatus?.state === 'done' ? 'Ekstrak Semula' : 'Ekstrak'}
-                                  </button>
+                                  <div className="inline-flex items-center justify-end gap-1.5">
+                                    {extracted && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRestorePdf(pdf.id)}
+                                        disabled={Boolean(batchProgress)}
+                                        title="Kembalikan ke senarai Belum Diekstrak"
+                                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+                                      >
+                                        <RotateCcw className="h-3 w-3" />
+                                        <span>Pulihkan</span>
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => void extractFiles([pdf], { isAuto: false })}
+                                      disabled={Boolean(batchProgress)}
+                                      className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+                                    >
+                                      {extracted ? 'Ekstrak Semula' : 'Ekstrak'}
+                                    </button>
+                                  </div>
                                 </td>
                               </tr>
                             );
@@ -2034,7 +2617,7 @@ export default function App() {
                       </h2>
                       <p className="mt-1 text-xs text-slate-500">
                         {syncMode === 'crosscheck'
-                          ? `Semak padanan baris di Lajur ${matchColumnLetter} dan sahkan nilai ID Hakmilik Baru untuk ditulis ke Lajur ${targetColumnLetter}.`
+                          ? `Jika ID Hakmilik Lama (PDF) sama dengan ID Hakmilik di Lajur ${matchColumnLetter}, sahkan ID Hakmilik Baru untuk diisi di Lajur ${targetColumnLetter}.`
                           : 'Sunting sebarang sel secara terus sebelum menekan butang kemas kini ke Google Sheet.'}
                       </p>
                     </div>
@@ -2190,10 +2773,10 @@ export default function App() {
                                     <th className="w-10 px-3 py-2.5 text-center">#</th>
                                     <th className="w-56 px-3 py-2.5">Fail PDF & Bukti</th>
                                     <th className="w-48 px-3 py-2.5">
-                                      Rujukan PDF (Lajur {matchColumnLetter})
+                                      ID Hakmilik Lama (PDF)
                                     </th>
                                     <th className="w-64 px-3 py-2.5">
-                                      Baris Dipadankan di Sheet (Lajur {matchColumnLetter})
+                                      Padanan Lajur {matchColumnLetter} di Sheet
                                     </th>
                                     <th className="w-36 px-3 py-2.5">
                                       Semasa ({targetColumnLetter})
@@ -2264,27 +2847,72 @@ export default function App() {
                                           )}
                                         </td>
                                         <td className="px-2.5 py-2.5">
-                                          <select
-                                            value={row.matchedSheetRowNumber ?? ''}
-                                            onChange={(e) => {
-                                              const val = e.target.value;
-                                              const rowNum = val ? Number(val) : null;
-                                              handleUpdateCrossCheckRow(row.rowKey, {
-                                                matchedSheetRowNumber: rowNum,
-                                                matchedReason: rowNum
-                                                  ? `Dipilih secara manual (Baris ${rowNum})`
-                                                  : `Tiada padanan dipilih`,
-                                              });
-                                            }}
-                                            className="h-8 w-full rounded border border-slate-200 bg-white px-2 text-xs text-slate-900 focus:border-emerald-700 focus:outline-none"
-                                          >
-                                            <option value="">-- Tiada padanan (Pilih baris) --</option>
-                                            {sheetRowOptions.map((opt) => (
-                                              <option key={opt.rowNumber} value={opt.rowNumber}>
-                                                Baris {opt.rowNumber} — {opt.matchVal || '(kosong)'}
-                                              </option>
-                                            ))}
-                                          </select>
+                                          {sheetRowOptions.length <= 500 ? (
+                                            <select
+                                              value={row.matchedSheetRowNumber ?? ''}
+                                              onChange={(e) => {
+                                                const val = e.target.value;
+                                                const rowNum = val ? Number(val) : null;
+                                                handleUpdateCrossCheckRow(row.rowKey, {
+                                                  matchedSheetRowNumber: rowNum,
+                                                  matchedReason: rowNum
+                                                    ? `Dipilih secara manual (Baris ${rowNum})`
+                                                    : `Tiada padanan dipilih`,
+                                                });
+                                              }}
+                                              className="h-8 w-full rounded border border-slate-200 bg-white px-2 text-xs text-slate-900 focus:border-emerald-700 focus:outline-none"
+                                            >
+                                              <option value="">-- Tiada padanan (Pilih baris) --</option>
+                                              {sheetRowOptions.map((opt) => (
+                                                <option key={opt.rowNumber} value={opt.rowNumber}>
+                                                  Baris {opt.rowNumber} — {opt.matchVal || '(kosong)'}
+                                                </option>
+                                              ))}
+                                            </select>
+                                          ) : (
+                                            <div className="space-y-1">
+                                              <div className="flex items-center gap-1.5">
+                                                <span className="text-[11px] text-slate-500 whitespace-nowrap">
+                                                  Baris:
+                                                </span>
+                                                <input
+                                                  type="number"
+                                                  min={2}
+                                                  max={sheetRows.length + 1}
+                                                  value={row.matchedSheetRowNumber ?? ''}
+                                                  onChange={(e) => {
+                                                    const raw = e.target.value;
+                                                    if (!raw) {
+                                                      handleUpdateCrossCheckRow(row.rowKey, {
+                                                        matchedSheetRowNumber: null,
+                                                        matchedReason: 'Tiada padanan dipilih',
+                                                      });
+                                                      return;
+                                                    }
+                                                    const num = Number(raw);
+                                                    if (
+                                                      Number.isInteger(num) &&
+                                                      num >= 2 &&
+                                                      num <= sheetRows.length + 1
+                                                    ) {
+                                                      handleUpdateCrossCheckRow(row.rowKey, {
+                                                        matchedSheetRowNumber: num,
+                                                        matchedReason: `Dipilih secara manual (Baris ${num})`,
+                                                      });
+                                                    }
+                                                  }}
+                                                  placeholder="No. baris"
+                                                  className="h-8 w-24 rounded border border-slate-200 bg-white px-2 font-mono text-xs text-slate-900 focus:border-emerald-700 focus:outline-none"
+                                                />
+                                                <span className="truncate text-xs font-medium text-slate-800">
+                                                  {isMatched
+                                                    ? String(matchedRowArr[matchColIndex] ?? '').trim() ||
+                                                      '(kosong)'
+                                                    : 'Tiada padanan'}
+                                                </span>
+                                              </div>
+                                            </div>
+                                          )}
                                           <div className="mt-1 text-[11px] text-slate-500">
                                             {row.matchedReason}
                                           </div>
@@ -2353,21 +2981,32 @@ export default function App() {
                                 </tbody>
                               </table>
                             </div>
-                            <div className="flex items-center justify-between border-t border-slate-100 bg-slate-50 px-6 py-3">
+                            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 bg-slate-50 px-6 py-3">
                               <span className="text-xs text-slate-600 tabular-nums">
                                 {readyCrossCheckUpdates.length} daripada{' '}
                                 {unsyncedCrossCheckRows.length} rekod sedia untuk ditulis ke Lajur{' '}
                                 {targetColumnLetter}.
                               </span>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setCrossCheckRows((prev) => prev.filter((r) => r.synced))
-                                }
-                                className="text-xs font-medium text-red-700 hover:underline"
-                              >
-                                Kosongkan Semua Pratonton
-                              </button>
+                              <div className="flex items-center gap-4">
+                                <button
+                                  type="button"
+                                  onClick={handleRematchAll}
+                                  disabled={sheetRows.length === 0}
+                                  className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-800 hover:underline disabled:opacity-50"
+                                >
+                                  <RefreshCw className="h-3.5 w-3.5" />
+                                  <span>Padan Semula Semua</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCrossCheckRows((prev) => prev.filter((r) => r.synced))
+                                  }
+                                  className="text-xs font-medium text-red-700 hover:underline"
+                                >
+                                  Kosongkan Semua Pratonton
+                                </button>
+                              </div>
                             </div>
                           </>
                         )}
@@ -2498,12 +3137,34 @@ export default function App() {
                         </div>
                       ) : (
                         <>
-                          {syncMode === 'crosscheck' && (
-                            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 bg-slate-50/70 px-6 py-3 text-xs">
-                              <div className="text-slate-600">
-                                Lajur rujukan: <span className="font-mono font-semibold text-slate-900">{matchColumnLetter}</span> ({matchColumnHeaderName}) · Lajur sasaran:{' '}
-                                <span className="font-mono font-semibold text-emerald-800">{targetColumnLetter}</span> ({targetColumnHeaderName})
+                          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 bg-slate-50/70 px-6 py-3 text-xs">
+                            <div className="flex flex-wrap items-center gap-3">
+                              <div className="relative">
+                                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                                <input
+                                  type="text"
+                                  value={sheetSearch}
+                                  onChange={(e) => setSheetSearch(e.target.value)}
+                                  placeholder="Cari dalam Sheet..."
+                                  className="h-8 w-52 rounded-md border border-slate-200 bg-white pr-2.5 pl-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-emerald-700 focus:outline-none"
+                                />
                               </div>
+                              {syncMode === 'crosscheck' && (
+                                <span className="text-slate-600">
+                                  Lajur rujukan:{' '}
+                                  <span className="font-mono font-semibold text-slate-900">
+                                    {matchColumnLetter}
+                                  </span>{' '}
+                                  ({matchColumnHeaderName}) · Sasaran:{' '}
+                                  <span className="font-mono font-semibold text-emerald-800">
+                                    {targetColumnLetter}
+                                  </span>{' '}
+                                  ({targetColumnHeaderName})
+                                </span>
+                              )}
+                            </div>
+
+                            {syncMode === 'crosscheck' && (
                               <label className="flex cursor-pointer items-center gap-2 text-slate-700">
                                 <input
                                   type="checkbox"
@@ -2512,11 +3173,12 @@ export default function App() {
                                   className="h-4 w-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-700"
                                 />
                                 <span>
-                                  Tunjuk baris Lajur {targetColumnLetter} kosong sahaja ({emptyTargetRowCount})
+                                  Tunjuk baris Lajur {targetColumnLetter} kosong sahaja (
+                                  {emptyTargetRowCount})
                                 </span>
                               </label>
-                            </div>
-                          )}
+                            )}
+                          </div>
 
                           <div className="overflow-x-auto">
                             <table className="w-full min-w-[800px] border-collapse text-left text-xs">
@@ -2558,7 +3220,7 @@ export default function App() {
                                 </tr>
                               </thead>
                               <tbody className="divide-y divide-slate-100">
-                                {displayedSheetRows.length === 0 ? (
+                                {paginatedSheetRows.length === 0 ? (
                                   <tr>
                                     <td
                                       colSpan={
@@ -2573,7 +3235,7 @@ export default function App() {
                                     </td>
                                   </tr>
                                 ) : (
-                                  displayedSheetRows.map(({ row, rowNumber }) => (
+                                  paginatedSheetRows.map(({ row, rowNumber }) => (
                                     <tr key={rowNumber} className="hover:bg-slate-50/60">
                                       <td className="px-3 py-2 text-center font-mono text-slate-400 tabular-nums">
                                         {rowNumber}
@@ -2614,6 +3276,43 @@ export default function App() {
                               </tbody>
                             </table>
                           </div>
+
+                          {displayedSheetRows.length > SHEET_PAGE_SIZE && (
+                            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 bg-slate-50 px-6 py-3 text-xs text-slate-600">
+                              <span className="tabular-nums">
+                                Menunjukkan baris{' '}
+                                {(safeSheetPage - 1) * SHEET_PAGE_SIZE + 1}–
+                                {Math.min(
+                                  safeSheetPage * SHEET_PAGE_SIZE,
+                                  displayedSheetRows.length
+                                )}{' '}
+                                daripada {displayedSheetRows.length} baris
+                              </span>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setSheetPage((p) => Math.max(1, p - 1))}
+                                  disabled={safeSheetPage <= 1}
+                                  className="h-8 rounded-md border border-slate-200 bg-white px-3 font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                                >
+                                  Sebelumnya
+                                </button>
+                                <span className="font-mono tabular-nums">
+                                  {safeSheetPage} / {totalSheetPages}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSheetPage((p) => Math.min(totalSheetPages, p + 1))
+                                  }
+                                  disabled={safeSheetPage >= totalSheetPages}
+                                  className="h-8 rounded-md border border-slate-200 bg-white px-3 font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                                >
+                                  Seterusnya
+                                </button>
+                              </div>
+                            </div>
+                          )}
                         </>
                       )}
                     </>
@@ -2638,7 +3337,7 @@ export default function App() {
                       <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
                         <div>
                           <label className="mb-1.5 block text-xs font-medium text-slate-700">
-                            Huruf Lajur Cross-Check dalam Google Sheet
+                            Huruf Lajur ID Hakmilik di Sheet (Padanan ID Lama PDF)
                           </label>
                           <input
                             type="text"
@@ -2681,7 +3380,7 @@ export default function App() {
                           value={customInstructions}
                           onChange={(e) => setCustomInstructions(e.target.value)}
                           rows={3}
-                          placeholder="Contoh: Rujukan Lajur D ialah No. Lot atau No. Hakmilik Lama; ID Hakmilik Baru biasanya terletak di bahagian atas kanan geran (format GRN / HSM / PN)."
+                          placeholder="Contoh: ID Hakmilik Lama berada di bahagian 'Hakmilik Terdahulu / Bekas Hakmilik' dan ID Hakmilik Baru di bahagian atas kanan geran."
                           className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-700 focus:outline-none"
                         />
                       </div>

@@ -177,22 +177,22 @@ async function startServer() {
             : '';
 
         const promptText = [
-          `Anda ialah pakar semakan silang (cross-check) dokumen hakmilik tanah dan rekod rasmi KPPU.`,
+          `Anda ialah pakar semakan silang dokumen hakmilik tanah (geran hakmilik, surat penggantian hakmilik, carian rasmi, atau dokumen KPPU).`,
           `Nama fail PDF: "${fileName}"`,
           ``,
-          `Tugas anda:`,
-          `1. Baca keseluruhan dokumen PDF ini (termasuk teks, jadual, dan halaman imbasan).`,
-          `2. Kenal pasti nilai rujukan untuk dipadankan dengan Lajur ${matchColumnLetter} ("${matchColumnHeader}") di dalam Google Sheet (contohnya nombor hakmilik lama, nombor lot/PT, nombor fail, atau pengenal utama yang sepadan dengan Lajur ${matchColumnLetter}).`,
-          `3. Ekstrak "ID Hakmilik Baru" (${targetColumnHeader}) daripada dokumen PDF untuk diisikan ke dalam Lajur ${targetColumnLetter}.`,
-          `4. Jika satu dokumen PDF mengandungi beberapa rekod/hakmilik berbeza dalam jadual, kembalikan setiap pasangan padanan dalam senarai "matches". Jika hanya satu dokumen/hakmilik utama, kembalikan 1 item.`,
+          `Peraturan kerja pengguna:`,
+          `- Cari "ID Hakmilik Lama" di dalam dokumen PDF ini untuk dipadankan dengan ID Hakmilik di Lajur ${matchColumnLetter} ("${matchColumnHeader}") dalam Google Sheet.`,
+          `- Cari "ID Hakmilik Baru" di dalam dokumen PDF ini untuk diisikan ke dalam Lajur ${targetColumnLetter} ("${targetColumnHeader}") Google Sheet.`,
+          `- Jika satu dokumen PDF mengandungi beberapa rekod pertukaran hakmilik (jadual berbilang baris), kembalikan setiap pasangan (ID Hakmilik Lama + ID Hakmilik Baru) dalam senarai "matches". Jika hanya satu hakmilik, kembalikan 1 item.`,
           ``,
           sampleSection,
           customInstructions ? `Arahan tambahan pengguna: ${customInstructions}` : '',
           ``,
-          `Peraturan ketat:`,
-          `- Jangan sekali-kali mereka atau mengagak ID Hakmilik Baru atau nilai padanan. Jika tiada dalam dokumen, pulangkan rentetan kosong "".`,
-          `- Kekalkan ejaan dan nombor tepat seperti tercatat pada dokumen.`,
-          `- Sertakan "alternativeIdentifiers" (sebarang nombor lot, nombor hakmilik lama, atau rujukan lain pada dokumen) untuk membantu pemadanan tepat jika format Lajur ${matchColumnLetter} sedikit berbeza.`,
+          `Peraturan ketat pengekstrakan:`,
+          `1. "matchValue" MESTILAH "ID Hakmilik Lama" (juga dikenali sebagai No. Hakmilik Lama / Hakmilik Asal / Hakmilik Terdahulu / Bekas Hakmilik) tepat seperti tercatat dalam PDF.`,
+          `2. "newHakmilikId" MESTILAH "ID Hakmilik Baru" (juga dikenali sebagai No. Hakmilik Baharu / Hakmilik Sambungan / Hakmilik Terbaharu) tepat seperti tercatat dalam PDF.`,
+          `3. Jangan sekali-kali tertukar antara ID Hakmilik Lama dan ID Hakmilik Baru, dan jangan reka nilai jika tiada dalam dokumen (pulangkan "").`,
+          `4. Sertakan dalam "alternativeIdentifiers" variasi format ID Hakmilik Lama yang mungkin wujud pada PDF (contohnya nombor tanpa awalan atau dengan kod mukim/daerah) supaya pemadanan dengan Lajur ${matchColumnLetter} tepat.`,
         ]
           .filter(Boolean)
           .join('\n');
@@ -223,19 +223,19 @@ async function startServer() {
                 },
                 matches: {
                   type: Type.ARRAY,
-                  description: 'Senarai pasangan data rujukan dan ID Hakmilik Baru daripada PDF.',
+                  description: 'Senarai pasangan ID Hakmilik Lama dan ID Hakmilik Baru daripada PDF.',
                   items: {
                     type: Type.OBJECT,
                     properties: {
                       matchValue: {
                         type: Type.STRING,
-                        description: `Nilai utama daripada PDF yang sepadan dengan Lajur ${matchColumnLetter} (${matchColumnHeader}).`,
+                        description: `ID Hakmilik Lama daripada PDF untuk dipadankan dengan Lajur ${matchColumnLetter} (${matchColumnHeader}).`,
                       },
                       alternativeIdentifiers: {
                         type: Type.ARRAY,
                         items: { type: Type.STRING },
                         description:
-                          'Senarai nombor rujukan lain pada dokumen (seperti No. Lot, No. PT, atau No. Hakmilik Lama) untuk semakan silang tambahan.',
+                          'Variasi format ID Hakmilik Lama atau nombor rujukan berkaitan pada dokumen untuk semakan silang tambahan.',
                       },
                       newHakmilikId: {
                         type: Type.STRING,
@@ -244,7 +244,7 @@ async function startServer() {
                       evidence: {
                         type: Type.STRING,
                         description:
-                          'Petikan ringkas daripada dokumen yang menunjukkan nilai rujukan dan ID Hakmilik Baru tersebut.',
+                          'Petikan ringkas daripada dokumen yang menunjukkan ID Hakmilik Lama dan ID Hakmilik Baru tersebut.',
                       },
                     },
                   },
