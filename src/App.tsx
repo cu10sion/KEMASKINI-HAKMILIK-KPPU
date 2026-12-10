@@ -70,7 +70,7 @@ import {
 import { ColumnConfigPanel } from './components/ColumnConfigPanel';
 
 type WorkspaceSection = 'setup' | 'pdfs' | 'preview' | 'columns';
-type PdfFilter = 'pending' | 'extracted' | 'in_sheet' | 'all';
+type PdfFilter = 'pending' | 'extracted' | 'in_sheet' | 'removed' | 'all';
 type CrossCheckFilter = 'all' | 'ready' | 'unmatched' | 'filled';
 
 const PREFS_STORAGE_KEY = 'kppu_pdf_sheets_prefs_v2';
@@ -82,6 +82,7 @@ interface ProcessedPdfRecord {
   name: string;
   folderId: string;
   extractedAt: string;
+  reason?: 'extracted' | 'removed';
 }
 
 interface SavedPrefs {
@@ -673,20 +674,34 @@ export default function App() {
     [syncMode, existingFileIds, existingFileNames, crossCheckRows]
   );
 
+  const isPdfRemoved = useCallback(
+    (pdf: DrivePdfFile) => processedPdfMap[pdf.id]?.reason === 'removed',
+    [processedPdfMap]
+  );
+
   const isPdfExtracted = useCallback(
     (pdf: DrivePdfFile) =>
-      Boolean(processedPdfMap[pdf.id]) || extractionStatusMap[pdf.id]?.state === 'done',
+      (Boolean(processedPdfMap[pdf.id]) && processedPdfMap[pdf.id]?.reason !== 'removed') ||
+      extractionStatusMap[pdf.id]?.state === 'done',
     [processedPdfMap, extractionStatusMap]
   );
 
   const pendingPdfs = useMemo(
-    () => pdfs.filter((pdf) => !isPdfAlreadyCompleted(pdf) && !isPdfExtracted(pdf)),
-    [pdfs, isPdfAlreadyCompleted, isPdfExtracted]
+    () =>
+      pdfs.filter(
+        (pdf) => !isPdfAlreadyCompleted(pdf) && !isPdfExtracted(pdf) && !isPdfRemoved(pdf)
+      ),
+    [pdfs, isPdfAlreadyCompleted, isPdfExtracted, isPdfRemoved]
   );
 
   const extractedPdfsCount = useMemo(
     () => pdfs.filter((pdf) => isPdfExtracted(pdf)).length,
     [pdfs, isPdfExtracted]
+  );
+
+  const removedPdfsCount = useMemo(
+    () => pdfs.filter((pdf) => isPdfRemoved(pdf)).length,
+    [pdfs, isPdfRemoved]
   );
 
   const inSheetPdfsCount = useMemo(
@@ -702,12 +717,14 @@ export default function App() {
       }
       const inSheet = isPdfAlreadyCompleted(pdf);
       const extracted = isPdfExtracted(pdf);
+      const removed = isPdfRemoved(pdf);
       if (pdfFilter === 'in_sheet') return inSheet;
       if (pdfFilter === 'extracted') return extracted;
-      if (pdfFilter === 'pending') return !inSheet && !extracted;
+      if (pdfFilter === 'removed') return removed;
+      if (pdfFilter === 'pending') return !inSheet && !extracted && !removed;
       return true;
     });
-  }, [pdfs, pdfSearch, pdfFilter, isPdfAlreadyCompleted, isPdfExtracted]);
+  }, [pdfs, pdfSearch, pdfFilter, isPdfAlreadyCompleted, isPdfExtracted, isPdfRemoved]);
 
   const selectedPdfList = useMemo(
     () => pdfs.filter((p) => selectedPdfIds[p.id]),
@@ -793,6 +810,7 @@ export default function App() {
           name: file.name,
           folderId,
           extractedAt: new Date().toISOString(),
+          reason: 'extracted',
         },
       }));
       setSelectedPdfIds((prev) => {
@@ -800,6 +818,46 @@ export default function App() {
         const next = { ...prev };
         delete next[file.id];
         return next;
+      });
+    },
+    [selectedFolder]
+  );
+
+  const handleRemovePdfs = useCallback(
+    (targetFiles: DrivePdfFile[]) => {
+      if (targetFiles.length === 0) return;
+      const nowIso = new Date().toISOString();
+      const folderId = selectedFolder?.id ?? '';
+      const targetIds = new Set(targetFiles.map((f) => f.id));
+
+      setProcessedPdfMap((prev) => {
+        const next = { ...prev };
+        for (const pdf of targetFiles) {
+          next[pdf.id] = {
+            id: pdf.id,
+            name: pdf.name,
+            folderId,
+            extractedAt: nowIso,
+            reason: 'removed',
+          };
+        }
+        return next;
+      });
+
+      setSelectedPdfIds((prev) => {
+        const next = { ...prev };
+        for (const id of targetIds) {
+          delete next[id];
+        }
+        return next;
+      });
+
+      setBanner({
+        type: 'info',
+        text:
+          targetFiles.length === 1
+            ? `Fail "${targetFiles[0].name}" dikeluarkan daripada senarai (fail di Google Drive kekal selamat).`
+            : `${targetFiles.length} fail PDF dikeluarkan daripada senarai (fail di Google Drive kekal selamat).`,
       });
     },
     [selectedFolder]
@@ -832,6 +890,7 @@ export default function App() {
           name: pdf.name,
           folderId,
           extractedAt: nowIso,
+          reason: 'removed',
         };
       }
       return next;
@@ -839,35 +898,56 @@ export default function App() {
     setSelectedPdfIds({});
     setBanner({
       type: 'info',
-      text: `${pendingPdfs.length} fail PDF sedia ada ditandakan selesai supaya hanya fail baharu yang masuk ke folder akan auto-diekstrak.`,
+      text: `${pendingPdfs.length} fail PDF sedia ada dikeluarkan daripada senarai menunggu supaya hanya fail baharu yang masuk ke folder akan auto-diekstrak.`,
     });
   }, [pendingPdfs, selectedFolder]);
 
-  const handleClearFolderProcessedHistory = useCallback(() => {
-    const folderId = selectedFolder?.id ?? '';
-    const folderPdfIds = new Set(pdfs.map((p) => p.id));
-    setProcessedPdfMap((prev) => {
-      const next: Record<string, ProcessedPdfRecord> = {};
-      for (const [id, rec] of Object.entries(prev)) {
-        const belongsToCurrent =
-          folderPdfIds.has(id) || (folderId && rec.folderId === folderId);
-        if (!belongsToCurrent) {
+  const handleClearFolderProcessedHistory = useCallback(
+    (scope: 'extracted' | 'removed') => {
+      const folderId = selectedFolder?.id ?? '';
+      const folderPdfIds = new Set(pdfs.map((p) => p.id));
+      const removedIdsToKeepDoneReset = new Set<string>();
+
+      setProcessedPdfMap((prev) => {
+        const next: Record<string, ProcessedPdfRecord> = {};
+        for (const [id, rec] of Object.entries(prev)) {
+          const belongsToCurrent =
+            folderPdfIds.has(id) || (folderId && rec.folderId === folderId);
+          const recReason = rec.reason === 'removed' ? 'removed' : 'extracted';
+          if (belongsToCurrent && recReason === scope) {
+            removedIdsToKeepDoneReset.add(id);
+            continue;
+          }
           next[id] = rec;
         }
+        return next;
+      });
+
+      if (scope === 'extracted') {
+        setExtractionStatusMap((prev) => {
+          const next: Record<string, ExtractionStatus> = {};
+          for (const [id, st] of Object.entries(prev)) {
+            if (!folderPdfIds.has(id) || st.state === 'extracting') {
+              next[id] = st;
+            }
+          }
+          return next;
+        });
+      } else if (removedIdsToKeepDoneReset.size > 0) {
+        setExtractionStatusMap((prev) => {
+          const next = { ...prev };
+          for (const id of removedIdsToKeepDoneReset) {
+            if (next[id] && next[id].state !== 'extracting') {
+              delete next[id];
+            }
+          }
+          return next;
+        });
       }
-      return next;
-    });
-    setExtractionStatusMap((prev) => {
-      const next: Record<string, ExtractionStatus> = {};
-      for (const [id, st] of Object.entries(prev)) {
-        if (!folderPdfIds.has(id) || st.state === 'extracting') {
-          next[id] = st;
-        }
-      }
-      return next;
-    });
-    setPdfFilter('pending');
-  }, [selectedFolder, pdfs]);
+      setPdfFilter('pending');
+    },
+    [selectedFolder, pdfs]
+  );
 
   const extractFiles = useCallback(
     async (targetFiles: DrivePdfFile[], options?: { isAuto?: boolean }) => {
@@ -1212,7 +1292,7 @@ export default function App() {
   const handleSelectAllPending = () => {
     const next: Record<string, boolean> = {};
     for (const pdf of filteredPdfs) {
-      if (!isPdfAlreadyCompleted(pdf) && !isPdfExtracted(pdf)) {
+      if (!isPdfAlreadyCompleted(pdf) && !isPdfExtracted(pdf) && !isPdfRemoved(pdf)) {
         next[pdf.id] = true;
       }
     }
@@ -2219,6 +2299,16 @@ export default function App() {
                       </button>
                       <button
                         type="button"
+                        onClick={() => handleRemovePdfs(selectedPdfList)}
+                        disabled={selectedPdfList.length === 0 || Boolean(batchProgress)}
+                        title="Keluarkan PDF yang dipilih daripada senarai tanpa memadam fail di Google Drive"
+                        className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-red-700 hover:border-red-200 hover:bg-red-50 disabled:opacity-50 disabled:text-slate-400 disabled:hover:border-slate-200 disabled:hover:bg-white whitespace-nowrap"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>Keluarkan PDF ({selectedPdfList.length})</span>
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => void extractFiles(selectedPdfList, { isAuto: false })}
                         disabled={selectedPdfList.length === 0 || Boolean(batchProgress)}
                         className="inline-flex h-9 items-center gap-2 rounded-lg bg-emerald-700 px-4 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
@@ -2302,14 +2392,25 @@ export default function App() {
                             </button>
                           )}
 
-                          {extractedPdfsCount > 0 && pdfFilter === 'extracted' && (
+                          {pdfFilter === 'extracted' && extractedPdfsCount > 0 && (
                             <button
                               type="button"
-                              onClick={handleClearFolderProcessedHistory}
+                              onClick={() => handleClearFolderProcessedHistory('extracted')}
                               disabled={Boolean(batchProgress)}
                               className="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap"
                             >
-                              Kosongkan Sejarah Ekstrak
+                              Pulihkan Semua Diekstrak
+                            </button>
+                          )}
+
+                          {pdfFilter === 'removed' && removedPdfsCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => handleClearFolderProcessedHistory('removed')}
+                              disabled={Boolean(batchProgress)}
+                              className="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap"
+                            >
+                              Pulihkan Semua Dikeluarkan
                             </button>
                           )}
                         </div>
@@ -2363,6 +2464,7 @@ export default function App() {
                           ['pending', `Belum Diekstrak (${pendingPdfs.length})`],
                           ['extracted', `Telah Diekstrak (${extractedPdfsCount})`],
                           ['in_sheet', `Selesai di Sheet (${inSheetPdfsCount})`],
+                          ['removed', `Dikeluarkan (${removedPdfsCount})`],
                           ['all', `Semua (${pdfs.length})`],
                         ] as const
                       ).map(([val, label]) => (
@@ -2484,13 +2586,14 @@ export default function App() {
                             <th className="w-28 px-3 py-2.5 text-right">Saiz</th>
                             <th className="w-32 px-3 py-2.5">Tarikh Ubah</th>
                             <th className="w-44 px-3 py-2.5">Status</th>
-                            <th className="w-48 px-4 py-2.5 text-right">Tindakan</th>
+                            <th className="w-60 px-4 py-2.5 text-right">Tindakan</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
                           {filteredPdfs.map((pdf) => {
                             const completed = isPdfAlreadyCompleted(pdf);
                             const extracted = isPdfExtracted(pdf);
+                            const removed = isPdfRemoved(pdf);
                             const exStatus = extractionStatusMap[pdf.id];
                             const isExtracting = exStatus?.state === 'extracting';
 
@@ -2567,13 +2670,15 @@ export default function App() {
                                       <CheckCircle2 className="h-3.5 w-3.5" />
                                       <span>Telah Diekstrak</span>
                                     </span>
+                                  ) : removed ? (
+                                    <span className="text-slate-500">Dikeluarkan</span>
                                   ) : (
                                     <span className="text-slate-500">Belum Diproses</span>
                                   )}
                                 </td>
                                 <td className="px-4 py-2.5 text-right">
                                   <div className="inline-flex items-center justify-end gap-1.5">
-                                    {extracted && (
+                                    {(extracted || removed) && (
                                       <button
                                         type="button"
                                         onClick={() => handleRestorePdf(pdf.id)}
@@ -2593,6 +2698,18 @@ export default function App() {
                                     >
                                       {extracted ? 'Ekstrak Semula' : 'Ekstrak'}
                                     </button>
+                                    {!removed && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRemovePdfs([pdf])}
+                                        disabled={Boolean(batchProgress)}
+                                        title="Keluarkan PDF daripada senarai (fail di Google Drive tidak dipadam)"
+                                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-red-700 hover:border-red-200 hover:bg-red-50 disabled:opacity-50 whitespace-nowrap"
+                                      >
+                                        <Trash2 className="h-3 w-3" />
+                                        <span>Keluarkan</span>
+                                      </button>
+                                    )}
                                   </div>
                                 </td>
                               </tr>
