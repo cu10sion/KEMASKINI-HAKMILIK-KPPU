@@ -21,6 +21,7 @@ import {
   AlertCircle,
   SlidersHorizontal,
   ArrowRight,
+  ArrowLeftRight,
 } from 'lucide-react';
 import {
   clearAccessToken,
@@ -36,6 +37,7 @@ import {
   extractCrossCheckViaServer,
   extractDriveIdFromInput,
   extractPdfViaServer,
+  GeminiRateLimitError,
   getDriveFolderMetadata,
   getSpreadsheetMetadata,
   GoogleAuthExpiredError,
@@ -56,6 +58,7 @@ import type {
   DriveFolder,
   DrivePdfFile,
   ExtractedRow,
+  ExtractionEngine,
   ExtractionStatus,
   SpreadsheetMetadata,
   SyncMode,
@@ -87,6 +90,7 @@ interface ProcessedPdfRecord {
 
 interface SavedPrefs {
   syncMode?: SyncMode;
+  extractionEngine?: ExtractionEngine;
   matchColumnLetter?: string;
   targetColumnLetter?: string;
   skipExistingTarget?: boolean;
@@ -189,8 +193,11 @@ export default function App() {
 
   const [activeSection, setActiveSection] = useState<WorkspaceSection>('setup');
 
-  // Sync Mode & Cross-Check Column Mapping (Default: D -> U)
+  // Sync Mode, Extraction Engine (Default: local 0-quota) & Cross-Check Mapping (Default: D -> U)
   const [syncMode, setSyncMode] = useState<SyncMode>(initialPrefs.syncMode ?? 'crosscheck');
+  const [extractionEngine, setExtractionEngine] = useState<ExtractionEngine>(
+    initialPrefs.extractionEngine ?? 'local'
+  );
   const [matchColumnLetter, setMatchColumnLetter] = useState<string>(
     initialPrefs.matchColumnLetter ?? 'D'
   );
@@ -258,6 +265,7 @@ export default function App() {
     initialPreview.crossCheckRows
   );
   const [crossCheckFilter, setCrossCheckFilter] = useState<CrossCheckFilter>('all');
+  const [expandedTextRowKeys, setExpandedTextRowKeys] = useState<Record<string, boolean>>({});
   const [extractedRows, setExtractedRows] = useState<ExtractedRow[]>(
     initialPreview.extractedRows
   );
@@ -265,6 +273,8 @@ export default function App() {
     current: number;
     total: number;
     currentFileName: string;
+    waitingSeconds?: number;
+    statusText?: string;
   } | null>(null);
   const [previewMode, setPreviewMode] = useState<'new' | 'existing'>('new');
 
@@ -280,6 +290,7 @@ export default function App() {
 
   // Concurrency & latest-state refs for background polling
   const isExtractingRef = useRef(false);
+  const cancelBatchRef = useRef(false);
   const isPollingRef = useRef(false);
   const processedPdfMapRef = useRef(processedPdfMap);
   const extractionStatusMapRef = useRef(extractionStatusMap);
@@ -321,6 +332,7 @@ export default function App() {
     try {
       const prefs: SavedPrefs = {
         syncMode,
+        extractionEngine,
         matchColumnLetter,
         targetColumnLetter,
         skipExistingTarget,
@@ -338,6 +350,7 @@ export default function App() {
     }
   }, [
     syncMode,
+    extractionEngine,
     matchColumnLetter,
     targetColumnLetter,
     skipExistingTarget,
@@ -950,7 +963,10 @@ export default function App() {
   );
 
   const extractFiles = useCallback(
-    async (targetFiles: DrivePdfFile[], options?: { isAuto?: boolean }) => {
+    async (
+      targetFiles: DrivePdfFile[],
+      options?: { isAuto?: boolean; engineOverride?: ExtractionEngine }
+    ) => {
       if (isExtractingRef.current) return;
       const activeToken = getAccessToken() || token;
       if (!activeToken) {
@@ -960,7 +976,9 @@ export default function App() {
       if (targetFiles.length === 0) return;
 
       const isAuto = Boolean(options?.isAuto);
+      const effectiveEngine = options?.engineOverride ?? extractionEngine;
       isExtractingRef.current = true;
+      cancelBatchRef.current = false;
       if (!isAuto) {
         setBanner(null);
       }
@@ -968,6 +986,11 @@ export default function App() {
       let successCount = 0;
       let errorCount = 0;
       let quotaHit = false;
+      let hardDailyQuotaHit = false;
+      let lastQuotaMessage = '';
+      // Local text extraction uses 0 API quota and runs rapidly; Gemini Free Tier paces >5 files at ~12.5s/file
+      let interFileDelayMs =
+        effectiveEngine === 'local' ? 150 : isAuto || targetFiles.length > 5 ? 12500 : 1500;
 
       const currentSheetRows = sheetRowsRef.current;
 
@@ -985,160 +1008,221 @@ export default function App() {
               ...currentSheetRows
                 .filter((r) => String(r[matchColIndex] ?? '').trim().length > 0)
                 .map((r) => String(r[matchColIndex] ?? '').trim()),
-            ].slice(0, 100)
+            ].slice(0, effectiveEngine === 'local' ? 150 : 100)
           : [];
 
       try {
         for (let i = 0; i < targetFiles.length; i++) {
+          if (cancelBatchRef.current) break;
           const file = targetFiles[i];
-          setBatchProgress({
-            current: i + 1,
-            total: targetFiles.length,
-            currentFileName: file.name,
-          });
-          setExtractionStatusMap((prev) => ({
-            ...prev,
-            [file.id]: { state: 'extracting' },
-          }));
 
-          try {
-            if (syncMode === 'crosscheck') {
-              const result = await extractCrossCheckViaServer(activeToken, {
-                fileId: file.id,
-                fileName: file.name,
-                matchColumnLetter,
-                matchColumnHeader: matchColumnHeaderName,
-                targetColumnLetter,
-                targetColumnHeader: targetColumnHeaderName,
-                sampleMatchValues: Array.from(new Set(prioritizedSampleValues)),
-                customInstructions,
-              });
+          for (let attempt = 0; attempt < 3; attempt++) {
+            if (cancelBatchRef.current) break;
 
-              const latestSheetRows = sheetRowsRef.current;
-              const newMatches: CrossCheckRow[] = result.matches.map((m, idx) => {
-                const matched = findBestSheetRowMatch(
-                  m.matchValue,
-                  m.alternativeIdentifiers,
-                  file.name,
-                  latestSheetRows,
-                  matchColIndex,
-                  matchColumnLetter
-                );
-                return {
-                  rowKey: `cc_${file.id}_${idx}_${Date.now()}`,
-                  fileId: file.id,
-                  fileName: file.name,
-                  documentSummary: result.documentSummary,
-                  extractedMatchValue: m.matchValue,
-                  alternativeIdentifiers: m.alternativeIdentifiers,
-                  newHakmilikId: m.newHakmilikId,
-                  evidence: m.evidence,
-                  matchedSheetRowNumber: matched.rowNumber,
-                  matchedReason: matched.reason,
-                  synced: false,
-                };
-              });
-
-              setCrossCheckRows((prev) => [
-                ...prev.filter((r) => r.fileId !== file.id || r.synced),
-                ...newMatches,
-              ]);
-              setExtractionStatusMap((prev) => ({
-                ...prev,
-                [file.id]: {
-                  state: 'done',
-                  summary: result.documentSummary,
-                  rowCount: newMatches.length,
-                },
-              }));
-              markPdfProcessed(file);
-              successCount++;
-            } else {
-              const result = await extractPdfViaServer(activeToken, {
-                fileId: file.id,
-                fileName: file.name,
-                columns,
-                customInstructions,
-              });
-
-              const nowLabel = new Date().toLocaleString('ms-MY', {
-                day: '2-digit',
-                month: '2-digit',
-                year: 'numeric',
-                hour: '2-digit',
-                minute: '2-digit',
-              });
-
-              const newRows: ExtractedRow[] = result.rows.map((rawValues, rIdx) => {
-                const filledValues: Record<string, string> = {};
-                for (const col of columns) {
-                  if (col.systemKey === 'fileName') {
-                    filledValues[col.name] = file.name;
-                  } else if (col.systemKey === 'fileId') {
-                    filledValues[col.name] = file.id;
-                  } else if (col.systemKey === 'updatedAt') {
-                    filledValues[col.name] = nowLabel;
-                  } else {
-                    filledValues[col.name] = rawValues[col.name] ?? '';
-                  }
-                }
-                return {
-                  rowKey: `${file.id}_${rIdx}_${Date.now()}`,
-                  fileId: file.id,
-                  fileName: file.name,
-                  documentSummary: result.documentSummary,
-                  values: filledValues,
-                  synced: false,
-                };
-              });
-
-              setExtractedRows((prev) => [
-                ...prev.filter((r) => r.fileId !== file.id || r.synced),
-                ...newRows,
-              ]);
-              setExtractionStatusMap((prev) => ({
-                ...prev,
-                [file.id]: {
-                  state: 'done',
-                  summary: result.documentSummary,
-                  rowCount: newRows.length,
-                },
-              }));
-              markPdfProcessed(file);
-              successCount++;
-            }
-          } catch (err: unknown) {
-            if (err instanceof GoogleAuthExpiredError) {
-              setBatchProgress(null);
-              if (isAuto) {
-                setAutoWatchEnabled(false);
-              }
-              handleAuthExpired();
-              return;
-            }
-            const errMsg = err instanceof Error ? err.message : 'Gagal mengekstrak PDF.';
-            errorCount++;
+            setBatchProgress({
+              current: i + 1,
+              total: targetFiles.length,
+              currentFileName: file.name,
+            });
             setExtractionStatusMap((prev) => ({
               ...prev,
-              [file.id]: {
-                state: 'error',
-                message: errMsg,
-              },
+              [file.id]: { state: 'extracting' },
             }));
 
-            if (isAuto && isQuotaOrRateLimitError(errMsg)) {
-              quotaHit = true;
-              setAutoWatchEnabled(false);
-              setAutoWatchPausedReason(
-                'Auto-pantau dijeda kerana had kuota API Gemini (429). Tunggu seketika sebelum menyambung semula.'
-              );
+            try {
+              if (syncMode === 'crosscheck') {
+                const result = await extractCrossCheckViaServer(activeToken, {
+                  fileId: file.id,
+                  fileName: file.name,
+                  matchColumnLetter,
+                  matchColumnHeader: matchColumnHeaderName,
+                  targetColumnLetter,
+                  targetColumnHeader: targetColumnHeaderName,
+                  sampleMatchValues: Array.from(new Set(prioritizedSampleValues)),
+                  customInstructions,
+                  engine: effectiveEngine,
+                });
+
+                const latestSheetRows = sheetRowsRef.current;
+                const newMatches: CrossCheckRow[] = result.matches.map((m, idx) => {
+                  const matched = findBestSheetRowMatch(
+                    m.matchValue,
+                    m.alternativeIdentifiers,
+                    file.name,
+                    latestSheetRows,
+                    matchColIndex,
+                    matchColumnLetter
+                  );
+                  return {
+                    rowKey: `cc_${file.id}_${idx}_${Date.now()}`,
+                    fileId: file.id,
+                    fileName: file.name,
+                    documentSummary: result.documentSummary,
+                    extractedMatchValue: m.matchValue,
+                    alternativeIdentifiers: m.alternativeIdentifiers,
+                    newHakmilikId: m.newHakmilikId,
+                    evidence: m.evidence,
+                    rawTextPreview: result.rawTextPreview,
+                    candidateTokens: result.candidateTokens,
+                    extractionEngineUsed: effectiveEngine,
+                    matchedSheetRowNumber: matched.rowNumber,
+                    matchedReason: matched.reason,
+                    synced: false,
+                  };
+                });
+
+                setCrossCheckRows((prev) => [
+                  ...prev.filter((r) => r.fileId !== file.id || r.synced),
+                  ...newMatches,
+                ]);
+                setExtractionStatusMap((prev) => ({
+                  ...prev,
+                  [file.id]: {
+                    state: 'done',
+                    summary: result.documentSummary,
+                    rowCount: newMatches.length,
+                  },
+                }));
+                markPdfProcessed(file);
+                successCount++;
+                break;
+              } else {
+                const result = await extractPdfViaServer(activeToken, {
+                  fileId: file.id,
+                  fileName: file.name,
+                  columns,
+                  customInstructions,
+                  engine: effectiveEngine,
+                });
+
+                const nowLabel = new Date().toLocaleString('ms-MY', {
+                  day: '2-digit',
+                  month: '2-digit',
+                  year: 'numeric',
+                  hour: '2-digit',
+                  minute: '2-digit',
+                });
+
+                const newRows: ExtractedRow[] = result.rows.map((rawValues, rIdx) => {
+                  const filledValues: Record<string, string> = {};
+                  for (const col of columns) {
+                    if (col.systemKey === 'fileName') {
+                      filledValues[col.name] = file.name;
+                    } else if (col.systemKey === 'fileId') {
+                      filledValues[col.name] = file.id;
+                    } else if (col.systemKey === 'updatedAt') {
+                      filledValues[col.name] = nowLabel;
+                    } else {
+                      filledValues[col.name] = rawValues[col.name] ?? '';
+                    }
+                  }
+                  return {
+                    rowKey: `${file.id}_${rIdx}_${Date.now()}`,
+                    fileId: file.id,
+                    fileName: file.name,
+                    documentSummary: result.documentSummary,
+                    values: filledValues,
+                    synced: false,
+                  };
+                });
+
+                setExtractedRows((prev) => [
+                  ...prev.filter((r) => r.fileId !== file.id || r.synced),
+                  ...newRows,
+                ]);
+                setExtractionStatusMap((prev) => ({
+                  ...prev,
+                  [file.id]: {
+                    state: 'done',
+                    summary: result.documentSummary,
+                    rowCount: newRows.length,
+                  },
+                }));
+                markPdfProcessed(file);
+                successCount++;
+                break;
+              }
+            } catch (err: unknown) {
+              if (err instanceof GoogleAuthExpiredError) {
+                setBatchProgress(null);
+                if (isAuto) {
+                  setAutoWatchEnabled(false);
+                }
+                handleAuthExpired();
+                return;
+              }
+
+              if (err instanceof GeminiRateLimitError && !err.isDailyQuota && attempt < 2) {
+                interFileDelayMs = 13000;
+                const waitSec = Math.max(5, err.retryAfterSeconds + 2);
+                for (let s = waitSec; s > 0; s--) {
+                  if (cancelBatchRef.current) break;
+                  setBatchProgress({
+                    current: i + 1,
+                    total: targetFiles.length,
+                    currentFileName: file.name,
+                    waitingSeconds: s,
+                    statusText: `Had kuota percuma (5 fail/minit) dicapai. Mencuba semula "${file.name}" dalam ${s}s...`,
+                  });
+                  await new Promise((resolve) => setTimeout(resolve, 1000));
+                }
+                if (cancelBatchRef.current) {
+                  setExtractionStatusMap((prev) => {
+                    const next = { ...prev };
+                    delete next[file.id];
+                    return next;
+                  });
+                  break;
+                }
+                continue;
+              }
+
+              const errMsg = err instanceof Error ? err.message : 'Gagal mengekstrak PDF.';
+              errorCount++;
+              setExtractionStatusMap((prev) => ({
+                ...prev,
+                [file.id]: {
+                  state: 'error',
+                  message: errMsg,
+                },
+              }));
+
+              if (err instanceof GeminiRateLimitError || isQuotaOrRateLimitError(errMsg)) {
+                quotaHit = true;
+                lastQuotaMessage = errMsg;
+                if (err instanceof GeminiRateLimitError && err.isDailyQuota) {
+                  hardDailyQuotaHit = true;
+                }
+                if (isAuto) {
+                  setAutoWatchEnabled(false);
+                  setAutoWatchPausedReason(errMsg);
+                }
+              }
               break;
             }
           }
 
-          // Polite pause between files to avoid bursting free-tier RPM limits
-          if (i < targetFiles.length - 1 && (isAuto || targetFiles.length > 1)) {
-            await new Promise((resolve) => setTimeout(resolve, 1200));
+          if (cancelBatchRef.current || hardDailyQuotaHit || (quotaHit && isAuto)) {
+            break;
+          }
+
+          // Space out requests cleanly in 500ms increments so Henti responds immediately
+          if (i < targetFiles.length - 1) {
+            const steps = Math.ceil(interFileDelayMs / 500);
+            for (let step = 0; step < steps; step++) {
+              if (cancelBatchRef.current) break;
+              if (interFileDelayMs >= 10000) {
+                const secLeft = Math.ceil(((steps - step) * 500) / 1000);
+                setBatchProgress({
+                  current: i + 1,
+                  total: targetFiles.length,
+                  currentFileName: file.name,
+                  waitingSeconds: secLeft,
+                  statusText: `Selesai "${file.name}". Menunggu ${secLeft}s sebelum fail seterusnya (had 5 fail/minit Free Tier)...`,
+                });
+              }
+              await new Promise((resolve) => setTimeout(resolve, 500));
+            }
           }
         }
       } finally {
@@ -1149,13 +1233,25 @@ export default function App() {
         }
       }
 
+      if (cancelBatchRef.current) {
+        setBanner({
+          type: 'info',
+          text:
+            successCount > 0
+              ? `Pemprosesan dihentikan oleh pengguna. ${successCount} fail berjaya diekstrak; selebihnya kekal di senarai menunggu.`
+              : 'Pemprosesan dihentikan oleh pengguna.',
+        });
+        return;
+      }
+
       if (quotaHit) {
         setBanner({
           type: 'error',
           text:
-            successCount > 0
-              ? `Auto-ekstrak memproses ${successCount} fail sebelum dijeda kerana had kuota API Gemini.`
-              : 'Auto-ekstrak dijeda sementara kerana had kuota API Gemini (429).',
+            lastQuotaMessage ||
+            (successCount > 0
+              ? `${successCount} fail berjaya diproses sebelum had kuota Gemini API dicapai.`
+              : 'Had kuota Gemini API dicapai (429).'),
         });
         return;
       }
@@ -1189,6 +1285,7 @@ export default function App() {
       token,
       handleAuthExpired,
       syncMode,
+      extractionEngine,
       matchColIndex,
       targetColIndex,
       matchColumnLetter,
@@ -1335,6 +1432,52 @@ export default function App() {
         );
         return {
           ...row,
+          matchedSheetRowNumber: matched.rowNumber,
+          matchedReason: matched.reason,
+        };
+      })
+    );
+  };
+
+  const handleSwapOldNewRow = (row: CrossCheckRow) => {
+    const nextOld = row.newHakmilikId.trim();
+    const nextNew = row.extractedMatchValue.trim();
+    const matched = findBestSheetRowMatch(
+      nextOld,
+      [],
+      row.fileName,
+      sheetRows,
+      matchColIndex,
+      matchColumnLetter
+    );
+    handleUpdateCrossCheckRow(row.rowKey, {
+      extractedMatchValue: nextOld,
+      newHakmilikId: nextNew,
+      alternativeIdentifiers: [],
+      matchedSheetRowNumber: matched.rowNumber,
+      matchedReason: matched.reason,
+    });
+  };
+
+  const handleSwapOldNewAll = () => {
+    setCrossCheckRows((prev) =>
+      prev.map((row) => {
+        if (row.synced) return row;
+        const nextOld = row.newHakmilikId.trim();
+        const nextNew = row.extractedMatchValue.trim();
+        const matched = findBestSheetRowMatch(
+          nextOld,
+          [],
+          row.fileName,
+          sheetRows,
+          matchColIndex,
+          matchColumnLetter
+        );
+        return {
+          ...row,
+          extractedMatchValue: nextOld,
+          newHakmilikId: nextNew,
+          alternativeIdentifiers: [],
           matchedSheetRowNumber: matched.rowNumber,
           matchedReason: matched.reason,
         };
@@ -1946,29 +2089,56 @@ export default function App() {
                         </p>
                       </div>
 
-                      <div className="inline-flex rounded-lg bg-slate-100 p-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => setSyncMode('crosscheck')}
-                          className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
-                            syncMode === 'crosscheck'
-                              ? 'bg-white text-slate-900 shadow-sm'
-                              : 'text-slate-600 hover:text-slate-900'
-                          }`}
-                        >
-                          Padanan Lajur ({matchColumnLetter} → {targetColumnLetter})
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setSyncMode('append')}
-                          className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
-                            syncMode === 'append'
-                              ? 'bg-white text-slate-900 shadow-sm'
-                              : 'text-slate-600 hover:text-slate-900'
-                          }`}
-                        >
-                          Tambah Baris Baharu
-                        </button>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <div className="inline-flex rounded-lg bg-slate-100 p-1">
+                          <button
+                            type="button"
+                            onClick={() => setExtractionEngine('local')}
+                            className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                              extractionEngine === 'local'
+                                ? 'bg-white text-emerald-800 shadow-sm'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            Teks PDF (0 Kuota API)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setExtractionEngine('gemini')}
+                            className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                              extractionEngine === 'gemini'
+                                ? 'bg-white text-slate-900 shadow-sm'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            AI Gemini (Imbasan)
+                          </button>
+                        </div>
+
+                        <div className="inline-flex rounded-lg bg-slate-100 p-1">
+                          <button
+                            type="button"
+                            onClick={() => setSyncMode('crosscheck')}
+                            className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                              syncMode === 'crosscheck'
+                                ? 'bg-white text-slate-900 shadow-sm'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            Padanan Lajur ({matchColumnLetter} → {targetColumnLetter})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSyncMode('append')}
+                            className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                              syncMode === 'append'
+                                ? 'bg-white text-slate-900 shadow-sm'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            Tambah Baris Baharu
+                          </button>
+                        </div>
                       </div>
                     </div>
 
@@ -2283,12 +2453,24 @@ export default function App() {
                         {selectedFolder ? `: ${selectedFolder.name}` : ''}
                       </h2>
                       <p className="mt-1 text-xs text-slate-500">
-                        {syncMode === 'crosscheck'
-                          ? `PDF yang telah diekstrak akan dikeluarkan secara automatik daripada senarai menunggu. Semak hasil di 03. Padanan & Sheet sebelum mengisi Lajur ${targetColumnLetter}.`
-                          : 'PDF yang telah diekstrak akan dikeluarkan secara automatik daripada senarai menunggu. Semak hasil di 03. Padanan & Sheet.'}
+                        {extractionEngine === 'local'
+                          ? 'Enjin aktif: Bacaan Teks PDF Tempatan (0 Kuota API · tiada had minit). PDF yang telah diekstrak dikeluarkan automatik daripada senarai menunggu.'
+                          : 'Enjin aktif: AI Gemini (untuk PDF imbasan gambar). PDF yang telah diekstrak dikeluarkan automatik daripada senarai menunggu.'}
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <select
+                        value={extractionEngine}
+                        onChange={(e) =>
+                          setExtractionEngine(e.target.value as ExtractionEngine)
+                        }
+                        disabled={Boolean(batchProgress)}
+                        aria-label="Enjin pengekstrakan PDF"
+                        className="h-9 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 focus:border-emerald-700 focus:outline-none disabled:opacity-50"
+                      >
+                        <option value="local">Enjin: Teks PDF (0 Kuota)</option>
+                        <option value="gemini">Enjin: AI Gemini (Imbasan)</option>
+                      </select>
                       <button
                         type="button"
                         onClick={handleSelectAllPending}
@@ -2486,17 +2668,40 @@ export default function App() {
 
                   {/* Batch Progress Notice */}
                   {batchProgress && (
-                    <div className="flex items-center justify-between gap-4 border-b border-emerald-200 bg-emerald-50 px-6 py-3 text-xs text-emerald-900">
+                    <div
+                      className={`flex items-center justify-between gap-4 border-b px-6 py-3 text-xs ${
+                        batchProgress.waitingSeconds
+                          ? 'border-amber-200 bg-amber-50 text-amber-900'
+                          : 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                      }`}
+                    >
                       <div className="flex items-center gap-2.5 min-w-0">
-                        <Loader2 className="h-4 w-4 shrink-0 animate-spin text-emerald-700" />
+                        <Loader2
+                          className={`h-4 w-4 shrink-0 animate-spin ${
+                            batchProgress.waitingSeconds ? 'text-amber-700' : 'text-emerald-700'
+                          }`}
+                        />
                         <span className="truncate font-medium">
-                          Memproses fail {batchProgress.current} daripada {batchProgress.total}:{' '}
-                          {batchProgress.currentFileName}
+                          {batchProgress.statusText
+                            ? batchProgress.statusText
+                            : `Memproses fail ${batchProgress.current} daripada ${batchProgress.total}: ${batchProgress.currentFileName}`}
                         </span>
                       </div>
-                      <span className="font-mono font-semibold tabular-nums shrink-0">
-                        {Math.round((batchProgress.current / batchProgress.total) * 100)}%
-                      </span>
+                      <div className="flex items-center gap-3 shrink-0">
+                        <span className="font-mono font-semibold tabular-nums">
+                          {batchProgress.current}/{batchProgress.total} (
+                          {Math.round((batchProgress.current / batchProgress.total) * 100)}%)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            cancelBatchRef.current = true;
+                          }}
+                          className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                        >
+                          Henti
+                        </button>
+                      </div>
                     </div>
                   )}
 
@@ -2633,8 +2838,24 @@ export default function App() {
                                     )}
                                   </div>
                                   {exStatus?.state === 'error' && exStatus.message && (
-                                    <div className="mt-0.5 text-xs text-red-700">
-                                      {exStatus.message}
+                                    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-red-700">
+                                      <span>{exStatus.message}</span>
+                                      {extractionEngine === 'local' && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            void extractFiles([pdf], {
+                                              isAuto: false,
+                                              engineOverride: 'gemini',
+                                            })
+                                          }
+                                          disabled={Boolean(batchProgress)}
+                                          className="inline-flex items-center gap-1 rounded border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+                                        >
+                                          <Sparkles className="h-3 w-3" />
+                                          <span>Imbas Fail Ini Guna AI</span>
+                                        </button>
+                                      )}
                                     </div>
                                   )}
                                   {exStatus?.state === 'done' && exStatus.summary && (
@@ -2934,6 +3155,98 @@ export default function App() {
                                               {row.evidence}
                                             </div>
                                           )}
+                                          <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                                            {row.rawTextPreview && (
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  setExpandedTextRowKeys((prev) => ({
+                                                    ...prev,
+                                                    [row.rowKey]: !prev[row.rowKey],
+                                                  }))
+                                                }
+                                                className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                                              >
+                                                {expandedTextRowKeys[row.rowKey]
+                                                  ? 'Tutup teks PDF'
+                                                  : 'Lihat teks PDF'}
+                                              </button>
+                                            )}
+                                            {row.extractionEngineUsed !== 'gemini' && (
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  void extractFiles(
+                                                    [{ id: row.fileId, name: row.fileName }],
+                                                    { isAuto: false, engineOverride: 'gemini' }
+                                                  )
+                                                }
+                                                disabled={Boolean(batchProgress)}
+                                                className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+                                              >
+                                                <Sparkles className="h-3 w-3" />
+                                                <span>Imbas Guna AI (1 Fail)</span>
+                                              </button>
+                                            )}
+                                          </div>
+                                          {expandedTextRowKeys[row.rowKey] && row.rawTextPreview && (
+                                            <div className="mt-2 rounded border border-slate-200 bg-slate-50 p-2 text-[11px]">
+                                              {row.candidateTokens &&
+                                                row.candidateTokens.length > 0 && (
+                                                  <div className="mb-2 border-b border-slate-200 pb-2">
+                                                    <div className="mb-1 font-medium text-slate-700">
+                                                      Kod dikesan (klik untuk isi):
+                                                    </div>
+                                                    <div className="flex flex-wrap gap-1.5">
+                                                      {row.candidateTokens.slice(0, 10).map((tok) => (
+                                                        <div
+                                                          key={tok}
+                                                          className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-800"
+                                                        >
+                                                          <span>{tok}</span>
+                                                          <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                              const matched = findBestSheetRowMatch(
+                                                                tok,
+                                                                row.alternativeIdentifiers,
+                                                                row.fileName,
+                                                                sheetRows,
+                                                                matchColIndex,
+                                                                matchColumnLetter
+                                                              );
+                                                              handleUpdateCrossCheckRow(row.rowKey, {
+                                                                extractedMatchValue: tok,
+                                                                matchedSheetRowNumber:
+                                                                  matched.rowNumber,
+                                                                matchedReason: matched.reason,
+                                                              });
+                                                            }}
+                                                            className="rounded bg-slate-100 px-1 py-0.5 text-[10px] font-sans font-medium text-slate-700 hover:bg-slate-200"
+                                                          >
+                                                            Lama
+                                                          </button>
+                                                          <button
+                                                            type="button"
+                                                            onClick={() =>
+                                                              handleUpdateCrossCheckRow(row.rowKey, {
+                                                                newHakmilikId: tok,
+                                                              })
+                                                            }
+                                                            className="rounded bg-emerald-50 px-1 py-0.5 text-[10px] font-sans font-medium text-emerald-800 hover:bg-emerald-100"
+                                                          >
+                                                            Baru
+                                                          </button>
+                                                        </div>
+                                                      ))}
+                                                    </div>
+                                                  </div>
+                                                )}
+                                              <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[10px] leading-relaxed text-slate-600">
+                                                {row.rawTextPreview}
+                                              </pre>
+                                            </div>
+                                          )}
                                         </td>
                                         <td className="px-2.5 py-2.5">
                                           <div className="flex gap-1">
@@ -2955,6 +3268,14 @@ export default function App() {
                                               className="h-8 shrink-0 rounded border border-slate-200 bg-white px-2 text-slate-600 hover:bg-slate-50 hover:text-slate-900"
                                             >
                                               <RefreshCw className="h-3 w-3" />
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => handleSwapOldNewRow(row)}
+                                              title="Tukar ID Hakmilik Lama ↔ Baru dan padan semula"
+                                              className="h-8 shrink-0 rounded border border-slate-200 bg-white px-2 text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+                                            >
+                                              <ArrowLeftRight className="h-3 w-3" />
                                             </button>
                                           </div>
                                           {row.alternativeIdentifiers.length > 0 && (
@@ -3113,6 +3434,14 @@ export default function App() {
                                 >
                                   <RefreshCw className="h-3.5 w-3.5" />
                                   <span>Padan Semula Semua</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={handleSwapOldNewAll}
+                                  className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 hover:underline"
+                                >
+                                  <ArrowLeftRight className="h-3.5 w-3.5" />
+                                  <span>Tukar Lama ↔ Baru Semua</span>
                                 </button>
                                 <button
                                   type="button"

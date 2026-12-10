@@ -2,6 +2,7 @@ import type {
   ColumnDefinition,
   DriveFolder,
   DrivePdfFile,
+  ExtractionEngine,
   SpreadsheetMetadata,
   SpreadsheetSummary,
 } from '../types';
@@ -10,6 +11,22 @@ export class GoogleAuthExpiredError extends Error {
   constructor(message = 'Sesi akses Google telah tamat tempoh. Sila log masuk semula.') {
     super(message);
     this.name = 'GoogleAuthExpiredError';
+  }
+}
+
+export class GeminiRateLimitError extends Error {
+  retryAfterSeconds: number;
+  isDailyQuota: boolean;
+
+  constructor(
+    message = 'Had kuota Gemini API dicapai (429).',
+    retryAfterSeconds = 45,
+    isDailyQuota = false
+  ) {
+    super(message);
+    this.name = 'GeminiRateLimitError';
+    this.retryAfterSeconds = retryAfterSeconds;
+    this.isDailyQuota = isDailyQuota;
   }
 }
 
@@ -408,6 +425,7 @@ export async function extractPdfViaServer(
     fileName: string;
     columns: ColumnDefinition[];
     customInstructions?: string;
+    engine?: ExtractionEngine;
   }
 ): Promise<{
   fileId: string;
@@ -423,6 +441,7 @@ export async function extractPdfViaServer(
     },
     body: JSON.stringify({
       mode: 'append',
+      engine: params.engine ?? 'local',
       fileId: params.fileId,
       fileName: params.fileName,
       columns: params.columns.map((c) => ({
@@ -440,11 +459,22 @@ export async function extractPdfViaServer(
 
   const data = (await res.json()) as {
     error?: string;
+    code?: number;
+    retryAfterSeconds?: number;
+    isDailyQuota?: boolean;
     fileId?: string;
     fileName?: string;
     documentSummary?: string;
     rows?: Array<Record<string, string>>;
   };
+
+  if (res.status === 429 || data.code === 429) {
+    throw new GeminiRateLimitError(
+      data.error || 'Had kuota Gemini API dicapai (429).',
+      data.retryAfterSeconds ?? 45,
+      Boolean(data.isDailyQuota)
+    );
+  }
 
   if (!res.ok) {
     throw new Error(data.error || `Ralat pengekstrakan PDF (${res.status}).`);
@@ -469,11 +499,14 @@ export async function extractCrossCheckViaServer(
     targetColumnHeader: string;
     sampleMatchValues: string[];
     customInstructions?: string;
+    engine?: ExtractionEngine;
   }
 ): Promise<{
   fileId: string;
   fileName: string;
   documentSummary: string;
+  rawTextPreview?: string;
+  candidateTokens?: string[];
   matches: Array<{
     matchValue: string;
     alternativeIdentifiers: string[];
@@ -489,6 +522,7 @@ export async function extractCrossCheckViaServer(
     },
     body: JSON.stringify({
       mode: 'crosscheck',
+      engine: params.engine ?? 'local',
       fileId: params.fileId,
       fileName: params.fileName,
       matchColumnLetter: params.matchColumnLetter,
@@ -506,9 +540,14 @@ export async function extractCrossCheckViaServer(
 
   const data = (await res.json()) as {
     error?: string;
+    code?: number;
+    retryAfterSeconds?: number;
+    isDailyQuota?: boolean;
     fileId?: string;
     fileName?: string;
     documentSummary?: string;
+    rawTextPreview?: string;
+    candidateTokens?: string[];
     matches?: Array<{
       matchValue: string;
       alternativeIdentifiers: string[];
@@ -516,6 +555,14 @@ export async function extractCrossCheckViaServer(
       evidence: string;
     }>;
   };
+
+  if (res.status === 429 || data.code === 429) {
+    throw new GeminiRateLimitError(
+      data.error || 'Had kuota Gemini API dicapai (429).',
+      data.retryAfterSeconds ?? 45,
+      Boolean(data.isDailyQuota)
+    );
+  }
 
   if (!res.ok) {
     throw new Error(data.error || `Ralat semakan silang PDF (${res.status}).`);
@@ -525,6 +572,8 @@ export async function extractCrossCheckViaServer(
     fileId: data.fileId ?? params.fileId,
     fileName: data.fileName ?? params.fileName,
     documentSummary: data.documentSummary ?? '',
+    rawTextPreview: typeof data.rawTextPreview === 'string' ? data.rawTextPreview : undefined,
+    candidateTokens: Array.isArray(data.candidateTokens) ? data.candidateTokens : undefined,
     matches: data.matches ?? [],
   };
 }

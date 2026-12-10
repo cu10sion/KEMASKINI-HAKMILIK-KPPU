@@ -36,6 +36,8 @@ export type SystemFieldKey = 'none' | 'fileName' | 'fileId' | 'updatedAt';
 
 export type SyncMode = 'crosscheck' | 'append';
 
+export type ExtractionEngine = 'local' | 'gemini';
+
 export interface ColumnDefinition {
   id: string;
   name: string;
@@ -61,6 +63,9 @@ export interface CrossCheckRow {
   alternativeIdentifiers: string[];
   newHakmilikId: string;
   evidence: string;
+  rawTextPreview?: string;
+  candidateTokens?: string[];
+  extractionEngineUsed?: ExtractionEngine;
   matchedSheetRowNumber: number | null; // 1-based row number in Google Sheet (data starts at 2)
   matchedReason: string;
   synced: boolean;

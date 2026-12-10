@@ -5,6 +5,11 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
+import {
+  extractAppendRowsFromPdfBuffer,
+  extractCrossCheckFromPdfBuffer,
+  ScannedPdfNoTextError,
+} from './serverPdfParser.ts';
 
 dotenv.config();
 
@@ -22,6 +27,7 @@ interface ColumnSpec {
 
 interface ExtractRequestBody {
   mode?: unknown;
+  engine?: unknown;
   fileId?: unknown;
   fileName?: unknown;
   columns?: unknown;
@@ -52,10 +58,126 @@ function isValidDriveFileId(id: string): boolean {
   return /^[a-zA-Z0-9_-]{8,128}$/.test(id);
 }
 
-async function downloadDrivePdfBase64(
+interface ParsedGeminiErrorDetail {
+  retryDelay?: string;
+  violations?: Array<{ quotaMetric?: string; quotaId?: string; quotaValue?: string }>;
+}
+
+interface ParsedGeminiErrorBody {
+  error?: {
+    code?: number;
+    message?: string;
+    status?: string;
+    details?: ParsedGeminiErrorDetail[];
+  };
+}
+
+function tryParseGeminiBody(rawMessage: string): ParsedGeminiErrorBody | null {
+  const jsonStart = rawMessage.indexOf('{');
+  if (jsonStart < 0) return null;
+  try {
+    return JSON.parse(rawMessage.slice(jsonStart)) as ParsedGeminiErrorBody;
+  } catch {
+    return null;
+  }
+}
+
+function parseGeminiApiError(error: unknown): {
+  status: number;
+  message: string;
+  retryAfterSeconds?: number;
+  isDailyQuota?: boolean;
+} {
+  const rawMessage =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+      ? error
+      : 'Ralat pelayan semasa memproses dokumen PDF.';
+
+  const errObj = error as { status?: number; code?: number } | null;
+  const numericStatus = Number(errObj?.status ?? errObj?.code ?? 0);
+
+  const parsedBody = tryParseGeminiBody(rawMessage);
+  const bodyCode = Number(parsedBody?.error?.code ?? 0);
+  const bodyStatus = String(parsedBody?.error?.status ?? '').toUpperCase();
+  const innerMessage = String(parsedBody?.error?.message ?? rawMessage);
+  const low = innerMessage.toLowerCase();
+
+  const isRateLimit =
+    numericStatus === 429 ||
+    bodyCode === 429 ||
+    bodyStatus === 'RESOURCE_EXHAUSTED' ||
+    low.includes('resource_exhausted') ||
+    low.includes('quota exceeded') ||
+    low.includes('rate limit');
+
+  if (isRateLimit) {
+    let retryAfterSeconds = 45;
+    const details: ParsedGeminiErrorDetail[] = parsedBody?.error?.details ?? [];
+    for (const d of details) {
+      if (typeof d.retryDelay === 'string') {
+        const match = d.retryDelay.match(/(\d+(?:\.\d+)?)/);
+        if (match?.[1]) {
+          retryAfterSeconds = Math.max(5, Math.ceil(Number(match[1])));
+        }
+      }
+    }
+
+    if (retryAfterSeconds === 45) {
+      const msgMatch = innerMessage.match(/retry in\s+(\d+(?:\.\d+)?)s/i);
+      if (msgMatch?.[1]) {
+        retryAfterSeconds = Math.max(5, Math.ceil(Number(msgMatch[1])));
+      }
+    }
+
+    const violations = details.flatMap((d) => d.violations ?? []);
+    const rpmViolation = violations.find((v) =>
+      String(v.quotaId ?? '').toLowerCase().includes('perminute')
+    );
+    const dayViolation = violations.find((v) =>
+      String(v.quotaId ?? '').toLowerCase().includes('perday')
+    );
+    const isZeroLimit = violations.some((v) => String(v.quotaValue ?? '') === '0');
+    const isDailyQuota = Boolean((dayViolation && !rpmViolation) || isZeroLimit);
+
+    const rpmLimit = rpmViolation?.quotaValue || '5';
+    const message = isDailyQuota
+      ? 'Had kuota harian Gemini API (Free Tier) telah habis. Anda boleh menaik taraf kepada kunci API berbayar di panel Settings > Secrets untuk kuota lebih tinggi.'
+      : `Had kuota Gemini API Free Tier (${rpmLimit} permintaan/minit) dicapai. Sila tunggu ${retryAfterSeconds} saat sebelum mencuba semula.`;
+
+    return {
+      status: 429,
+      message,
+      retryAfterSeconds,
+      isDailyQuota,
+    };
+  }
+
+  if (
+    numericStatus === 403 ||
+    bodyCode === 403 ||
+    bodyStatus === 'PERMISSION_DENIED' ||
+    low.includes('api_key_invalid') ||
+    low.includes('permission_denied')
+  ) {
+    return {
+      status: 403,
+      message:
+        'Kunci Gemini API tidak sah atau tiada kebenaran. Sila semak kunci API anda di panel Settings > Secrets.',
+    };
+  }
+
+  return {
+    status: numericStatus >= 400 && numericStatus < 600 ? numericStatus : 500,
+    message: innerMessage.slice(0, 350),
+  };
+}
+
+async function downloadDrivePdfBuffer(
   fileId: string,
   authHeader: string
-): Promise<{ base64Pdf?: string; errorStatus?: number; errorMessage?: string }> {
+): Promise<{ pdfBuffer?: Buffer; errorStatus?: number; errorMessage?: string }> {
   const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
   const driveRes = await fetch(driveUrl, {
     headers: {
@@ -101,7 +223,7 @@ async function downloadDrivePdfBase64(
   }
 
   return {
-    base64Pdf: Buffer.from(arrayBuffer).toString('base64'),
+    pdfBuffer: Buffer.from(arrayBuffer),
   };
 }
 
@@ -122,6 +244,7 @@ async function startServer() {
 
     const body = req.body as ExtractRequestBody;
     const mode = body.mode === 'crosscheck' ? 'crosscheck' : 'append';
+    const engine = body.engine === 'gemini' ? 'gemini' : 'local';
     const fileId = typeof body.fileId === 'string' ? body.fileId.trim() : '';
     const fileName = typeof body.fileName === 'string' ? body.fileName.trim() : 'dokumen.pdf';
     const customInstructions =
@@ -133,18 +256,45 @@ async function startServer() {
     }
 
     try {
-      const downloadResult = await downloadDrivePdfBase64(fileId, authHeader);
-      if (downloadResult.errorStatus || !downloadResult.base64Pdf) {
+      const downloadResult = await downloadDrivePdfBuffer(fileId, authHeader);
+      if (downloadResult.errorStatus || !downloadResult.pdfBuffer) {
         res.status(downloadResult.errorStatus ?? 500).json({
           error: downloadResult.errorMessage ?? 'Gagal memuat turun fail PDF.',
         });
         return;
       }
 
-      const ai = getGeminiClient();
+      const pdfBuffer = downloadResult.pdfBuffer;
 
       // Mode 1: Cross-check Column D & extract ID Hakmilik Baru for Column U
       if (mode === 'crosscheck') {
+        const sampleMatchValues = Array.isArray(body.sampleMatchValues)
+          ? body.sampleMatchValues
+              .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+              .slice(0, 150)
+          : [];
+
+        if (engine === 'local') {
+          const localResult = await extractCrossCheckFromPdfBuffer(
+            pdfBuffer,
+            fileName,
+            sampleMatchValues
+          );
+          res.json({
+            mode: 'crosscheck',
+            engine: 'local',
+            fileId,
+            fileName,
+            documentSummary: localResult.documentSummary,
+            matches: localResult.matches,
+            rawTextPreview: localResult.rawTextPreview,
+            candidateTokens: localResult.candidateTokens,
+          });
+          return;
+        }
+
+        const ai = getGeminiClient();
+        const base64Pdf = pdfBuffer.toString('base64');
         const matchColumnLetter =
           typeof body.matchColumnLetter === 'string' && body.matchColumnLetter.trim()
             ? body.matchColumnLetter.trim().toUpperCase()
@@ -161,12 +311,6 @@ async function startServer() {
           typeof body.targetColumnHeader === 'string' && body.targetColumnHeader.trim()
             ? body.targetColumnHeader.trim()
             : `ID Hakmilik Baru (Lajur ${targetColumnLetter})`;
-
-        const sampleMatchValues = Array.isArray(body.sampleMatchValues)
-          ? body.sampleMatchValues
-              .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-              .slice(0, 150)
-          : [];
 
         const sampleSection =
           sampleMatchValues.length > 0
@@ -204,7 +348,7 @@ async function startServer() {
               {
                 inlineData: {
                   mimeType: 'application/pdf',
-                  data: downloadResult.base64Pdf,
+                  data: base64Pdf,
                 },
               },
               {
@@ -333,13 +477,30 @@ async function startServer() {
       if (extractableColumns.length === 0) {
         res.json({
           mode: 'append',
+          engine,
           fileId,
           fileName,
-          documentSummary: 'Tiada lajur pengekstrakan AI dikonfigurasi; hanya lajur sistem diisi.',
+          documentSummary: 'Tiada lajur pengekstrakan dikonfigurasi; hanya lajur sistem diisi.',
           rows: [{}],
         });
         return;
       }
+
+      if (engine === 'local') {
+        const localAppend = await extractAppendRowsFromPdfBuffer(pdfBuffer, fileName, columns);
+        res.json({
+          mode: 'append',
+          engine: 'local',
+          fileId,
+          fileName,
+          documentSummary: localAppend.documentSummary,
+          rows: localAppend.rows,
+        });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      const base64Pdf = pdfBuffer.toString('base64');
 
       const rowProperties: Record<string, { type: Type; description: string }> = {};
       const fieldGuideLines: string[] = [];
@@ -380,7 +541,7 @@ async function startServer() {
             {
               inlineData: {
                 mimeType: 'application/pdf',
-                data: downloadResult.base64Pdf,
+                data: base64Pdf,
               },
             },
             {
@@ -445,10 +606,24 @@ async function startServer() {
         rows: mappedRows,
       });
     } catch (error: unknown) {
-      const message =
-        error instanceof Error ? error.message : 'Ralat pelayan semasa memproses dokumen PDF.';
       console.error('PDF extraction error:', error);
-      res.status(500).json({ error: message });
+      if (error instanceof ScannedPdfNoTextError) {
+        res.status(422).json({
+          error: error.message,
+          code: 422,
+        });
+        return;
+      }
+      const parsedErr = parseGeminiApiError(error);
+      if (parsedErr.status === 429 && parsedErr.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(parsedErr.retryAfterSeconds));
+      }
+      res.status(parsedErr.status).json({
+        error: parsedErr.message,
+        code: parsedErr.status,
+        retryAfterSeconds: parsedErr.retryAfterSeconds,
+        isDailyQuota: parsedErr.isDailyQuota,
+      });
     }
   });
 

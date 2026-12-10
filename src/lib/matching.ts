@@ -146,7 +146,7 @@ export function findBestSheetRowMatch(
     }
 
     const altCompact = normalizeIdentifier(alt);
-    if (altCompact.length >= 4) {
+    if (altCompact.length >= 3) {
       const compactHits = indexedRows.filter((r) => r.normCompact === altCompact);
       if (compactHits.length === 1) {
         return {
@@ -157,7 +157,7 @@ export function findBestSheetRowMatch(
     }
 
     const altCanonical = canonicalizeHakmilikId(alt);
-    if (altCanonical.length >= 4) {
+    if (altCanonical.length >= 3) {
       const canonicalHits = indexedRows.filter((r) => r.canonical === altCanonical);
       if (canonicalHits.length === 1) {
         return {
@@ -172,9 +172,9 @@ export function findBestSheetRowMatch(
   const baseName = fileName.replace(/\.pdf$/i, '');
   const fileCompact = normalizeIdentifier(baseName);
   const fileCanonical = canonicalizeHakmilikId(baseName);
-  if (fileCompact.length >= 4) {
+  if (fileCompact.length >= 3) {
     const fileHits = indexedRows.filter(
-      (r) => r.normCompact === fileCompact || (fileCanonical.length >= 4 && r.canonical === fileCanonical)
+      (r) => r.normCompact === fileCompact || (fileCanonical.length >= 3 && r.canonical === fileCanonical)
     );
     if (fileHits.length === 1) {
       return {
